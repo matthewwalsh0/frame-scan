@@ -217,8 +217,9 @@ async function tx(hash) {
     ${check(t.receiptStatus === 1, 'Included & succeeded', `block #${t.blockNumber}, ${t.frames.filter((f) => f.receipt?.status === 1).length}/${t.frames.length} frames succeeded`)}
     ${pq ? check(pq.verifies, 'ML-DSA-44 signature valid', 'verified independently with @noble/post-quantum over the sig hash we recompute from raw bytes') : ''}
     ${pq ? check(!pq.tamperedVerifies, 'Rejects tampered hash', 'negative control: flipping 1 bit of the sig hash fails verification') : ''}
-    ${pq ? check(pq.derivedAddressMatchesSender, 'Public key ↔ sender', `CREATE2 with init code read from the on-chain factory = ${short(pq.derivedAddress, 4)}`) : ''}
-    ${pq ? check(pq.committedKeyHashMatches, 'Key committed on-chain', `keccak256(pk) equals the key hash stored in the account’s deployed code`) : ''}
+    ${pq && pq.delegation ? check(Boolean(pq.delegation.delegateLabel), 'Public key ↔ sender', `EIP-7702 EOA delegated to ${pq.delegation.delegateLabel ?? short(pq.delegation.delegate, 4)}, which checks the key against its registered hash`) : ''}
+    ${pq && !pq.delegation ? check(pq.derivedAddressMatchesSender, 'Public key ↔ sender', `CREATE2 with init code read from the on-chain factory = ${short(pq.derivedAddress, 4)}`) : ''}
+    ${pq ? check(pq.committedKeyHashMatches, 'Key committed on-chain', pq.delegation ? 'keccak256(pk) equals pqKeyHash() registered on the sender (current state)' : 'keccak256(pk) equals the key hash stored in the account’s deployed code') : ''}
     ${pq && pq.deployFrameKeyHashMatches !== null ? check(pq.deployFrameKeyHashMatches, 'Deploy frame binds key', 'factory deploy frame data = keccak256(pk)') : ''}
     ${check(t.checks.reencodeMatchesRaw, 'Decoding is lossless', 'independent RLP decoder: re-encoding equals the raw bytes from the node')}
     ${check(t.checks.hashMatches, 'Tx hash recomputed', 'keccak256(raw) equals the node’s tx hash')}
@@ -248,7 +249,9 @@ async function tx(hash) {
       <div class="kv">
         <div class="k">Signed message</div><div class="v mono">${t.sigHash} <span class="muted">(keccak256 of the tx with empty-msg signature bytes elided)</span></div>
         <div class="k">keccak256(public key)</div><div class="v mono">${s.keyHash}</div>
-        <div class="k">Derived account</div><div class="v">${addr(s.derivedAddress)} ${s.derivedAddressMatchesSender ? '<span class="pill ok">= sender</span>' : '<span class="pill bad">≠ sender</span>'}</div>
+        ${s.delegation
+          ? `<div class="k">Registered key</div><div class="v mono">${s.committedKeyHash ?? 'none'} ${s.committedKeyHashMatches ? '<span class="pill ok">= keccak256(pk)</span>' : '<span class="pill bad">≠ keccak256(pk)</span>'} <span class="muted">pqKeyHash() via EIP-7702 delegate ${s.delegation.delegateLabel ?? s.delegation.delegate}</span></div>`
+          : `<div class="k">Derived account</div><div class="v">${addr(s.derivedAddress)} ${s.derivedAddressMatchesSender ? '<span class="pill ok">= sender</span>' : '<span class="pill bad">≠ sender</span>'}</div>`}
         <div class="k">Local verification</div><div class="v">${s.verifies ? '<span class="pill ok">✓ valid</span>' : '<span class="pill bad">✕ invalid</span>'} <span class="muted">on-chain: VERIFY frame → ML-DSA-44 precompile 0x12</span></div>
       </div>
       <details><summary>Public key (${num(s.publicKeySize)} bytes)</summary><div class="bytes pk">${s.publicKey}</div></details>

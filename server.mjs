@@ -250,6 +250,8 @@ async function analyzeFrameTx(raw, node, receipt) {
     rpc('eth_getCode', [PQ_FACTORY, 'latest']),
   ]);
   const accountInitCode = extractTrailingData(fromHex(factoryCode));
+  // EIP-7702 EOAs commit their key in the delegate's storage (pqKeyHash()), not in their code.
+  const delegation = await getDelegation(sender, accountCode);
 
   const signatures = tx.signatures.map((s) => {
     const entry = {
@@ -269,11 +271,14 @@ async function analyzeFrameTx(raw, node, receipt) {
     const tampered = message.slice();
     tampered[0] ^= 1;
     const keyHash = hex(keccak_256(publicKey));
-    const committedKeyHash = accountCode.length >= 66 ? `0x${accountCode.slice(-64)}` : null;
-    const derivedAddress = accountInitCode ? create2(PQ_FACTORY, keyHash, accountInitCode) : null;
+    const committedKeyHash = delegation
+      ? delegation.pqKeyHash
+      : accountCode.length >= 66 ? `0x${accountCode.slice(-64)}` : null;
+    const derivedAddress = !delegation && accountInitCode ? create2(PQ_FACTORY, keyHash, accountInitCode) : null;
 
     return Object.assign(entry, {
       accountInitCodeSize: accountInitCode?.length ?? 0,
+      delegation,
       algorithm: 'ML-DSA-44 (FIPS 204)',
       committedKeyHash,
       committedKeyHashMatches: committedKeyHash === keyHash,
