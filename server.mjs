@@ -18,11 +18,25 @@ const PQ_FACTORY = (process.env.PQ_FACTORY ?? '0x0000000000000000000000000000000
 const RPC = process.env.RPC ?? 'http://127.0.0.1:8545';
 const SCAN_DEPTH = 20_000;
 
+// EIP-7702 delegation indicator, and the EIP-7851 variant marking a permanently disabled ECDSA authority.
+const DELEGATION_PREFIX = '0xef0100';
+const DELEGATION_PREFIX_ECDSA_DISABLED = '0xef0101';
+const PQ_KEY_HASH_SELECTOR = selector('pqKeyHash()');
+
+// Known contract ABI fragments, matched by selector / topic computed locally.
+const FUNCTIONS = Object.fromEntries(
+  ['registerPQKey(bytes32)', 'registerPQKeyAndDisableECDSA(bytes32)', 'disableECDSA()', 'validateFrame()'].map((sig) => [selector(sig), sig]),
+);
+const EVENTS = Object.fromEntries(['PQKeyRegistered(bytes32)', 'ECDSADisabled()'].map((sig) => [hex(keccak_256(new TextEncoder().encode(sig))), sig]));
+const ECDSA_DISABLED_TOPIC = Object.keys(EVENTS).find((t) => EVENTS[t] === 'ECDSADisabled()');
+
 const KNOWN = {
   '0x0000000000000000000000000000000000000012': 'ML-DSA-44 precompile',
   '0x000000000000000000000000000000000000dead': 'Burn (0xdEaD)',
   '0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266': 'Faucet (dev key 0)',
   [PQ_FACTORY]: 'PQ Account Factory',
+  '0xb1f6b2e6b6e28bfce0b670f284b4d3d9056fd2c7': 'PQ EIP-7702 DeleGator v0.2.0',
+  '0x03315d269b530facbbfc43db07dd673e2eb2892a': 'PQ EIP-7702 DeleGator v0.1.0',
 };
 
 const blockCache = new Map();
@@ -108,11 +122,57 @@ async function getAddress(address) {
     balance: BigInt(balance),
     code,
     codeSize: (code.length - 2) / 2,
+    delegation: await getDelegation(address, code),
     isPQAccount: txs.some((t) => t.type === 6 && t.from === address),
     label: KNOWN[address] ?? null,
     nonce: Number(nonce),
     txs,
   };
+}
+
+// EIP-7702 delegation of an account. The protocol records an EIP-7851 ECDSA disable only as the
+// 0xef0101 code prefix (nothing in receipts), so when it happened comes from the delegate's event.
+async function getDelegation(address, code) {
+  const parsed = parseDelegation(code);
+  if (!parsed) return null;
+  const [keyHash, disabledLogs] = await Promise.all([
+    rpc('eth_call', [{ data: PQ_KEY_HASH_SELECTOR, to: address }, 'latest']).catch(() => null),
+    parsed.ecdsaDisabled
+      ? rpc('eth_getLogs', [{ address, fromBlock: '0x0', toBlock: 'latest', topics: [ECDSA_DISABLED_TOPIC] }]).catch(() => [])
+      : [],
+  ]);
+  const disabledLog = disabledLogs?.[0];
+  return {
+    ...parsed,
+    delegateLabel: KNOWN[parsed.delegate] ?? null,
+    disabledAt: disabledLog ? { blockNumber: Number(disabledLog.blockNumber), hash: disabledLog.transactionHash.toLowerCase() } : null,
+    pqKeyHash: keyHash?.length === 66 && !/^0x0+$/u.test(keyHash) ? keyHash : null,
+  };
+}
+
+function parseDelegation(code) {
+  const c = (code ?? '').toLowerCase();
+  if (c.length !== 48 || (!c.startsWith(DELEGATION_PREFIX) && !c.startsWith(DELEGATION_PREFIX_ECDSA_DISABLED))) return null;
+  return { delegate: `0x${c.slice(8)}`, ecdsaDisabled: c.startsWith(DELEGATION_PREFIX_ECDSA_DISABLED), prefix: c.slice(0, 8) };
+}
+
+function decodeLogs(logs) {
+  return (logs ?? []).map((l) => {
+    const event = EVENTS[l.topics?.[0]?.toLowerCase()] ?? null;
+    return { address: l.address.toLowerCase(), data: l.data, event, topics: l.topics };
+  });
+}
+
+function decodeInput(data) {
+  const sig = FUNCTIONS[(data ?? '').slice(0, 10).toLowerCase()];
+  if (!sig) return null;
+  const args = [];
+  for (let i = 10; i + 64 <= data.length; i += 64) args.push(`0x${data.slice(i, i + 64)}`);
+  return { args, signature: sig };
+}
+
+function selector(sig) {
+  return hex(keccak_256(new TextEncoder().encode(sig)).subarray(0, 4));
 }
 
 async function search(q) {
@@ -148,10 +208,33 @@ async function getTransaction(hash) {
     rawSize: raw.length,
     receiptStatus: receipt ? Number(receipt.status) : null,
   };
+  const logs = decodeLogs(receipt?.logs);
+  const from = node.from.toLowerCase();
+  const fromCode = await rpc('eth_getCode', [from, 'latest']);
+  const ecdsa = {
+    // Current state only: the node does not keep historical state.
+    senderNow: parseDelegation(fromCode),
+    disabledInTx: logs.some((l) => l.event === 'ECDSADisabled()'),
+  };
   if (type !== 6) {
-    return { ...base, gasLimit: BigInt(node.gas), input: node.input, maxFeePerGas: node.maxFeePerGas ? BigInt(node.maxFeePerGas) : null, maxPriorityFeePerGas: node.maxPriorityFeePerGas ? BigInt(node.maxPriorityFeePerGas) : null };
+    return {
+      ...base,
+      authorizations: (node.authorizationList ?? []).map((a) => ({
+        address: a.address.toLowerCase(),
+        addressLabel: KNOWN[a.address.toLowerCase()] ?? null,
+        chainId: Number(a.chainId),
+        nonce: Number(a.nonce),
+      })),
+      ecdsa,
+      gasLimit: BigInt(node.gas),
+      input: node.input,
+      inputDecoded: decodeInput(node.input),
+      logs,
+      maxFeePerGas: node.maxFeePerGas ? BigInt(node.maxFeePerGas) : null,
+      maxPriorityFeePerGas: node.maxPriorityFeePerGas ? BigInt(node.maxPriorityFeePerGas) : null,
+    };
   }
-  return { ...base, ...(await analyzeFrameTx(raw, node, receipt)) };
+  return { ...base, ecdsa, ...(await analyzeFrameTx(raw, node, receipt)) };
 }
 
 async function analyzeFrameTx(raw, node, receipt) {
@@ -220,7 +303,8 @@ async function analyzeFrameTx(raw, node, receipt) {
       executionGas: f.executionGas,
       flags: f.flags,
       index: f.index,
-      logs: r?.logs ?? [],
+      dataDecoded: decodeInput(f.data),
+      logs: decodeLogs(r?.logs),
       mode: f.mode,
       modeName: MODES[f.mode] ?? `MODE(${f.mode})`,
       receipt: r

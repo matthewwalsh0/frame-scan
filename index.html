@@ -106,6 +106,14 @@ const blockLink = (n) => n == null ? '<span class="muted">pending</span>' : `<a 
 const typePill = (t) => t === 6 ? '<span class="pill t6">◆ Frame 0x06</span>' : `<span class="pill tx">Type ${t}</span>`;
 const modeDots = (modes) => `<span class="modes" title="${modes.join(' → ')}">${modes.map((m) => `<i style="background:${MODE_COLORS[m]}"></i>`).join('')}</span>`;
 const statusPill = (s) => s === 1 ? '<span class="pill ok">✓ Success</span>' : s === 2 ? '<span class="pill skip">↷ Skipped</span>' : s === 0 ? '<span class="pill bad">✕ Failed</span>' : '<span class="pill tx">Pending</span>';
+const ecdsaPill = '<span class="pill bad" title="EIP-7851: code prefix 0xef0101, ECDSA-signed txs and 7702 authorizations from this account are invalid">🔒 ECDSA disabled</span>';
+const callText = (d) => d ? `<span class="pill tx">${esc(d.signature)}</span>${d.args.length ? ` <span class="mono muted">${d.args.map(esc).join(', ')}</span>` : ''}` : '';
+const logsHtml = (logs) => logs.map((l) => `<div>${l.event ? `<span class="pill ${l.event === 'ECDSADisabled()' ? 'bad' : 'ok'}">${esc(l.event)}</span>` : `<span class="muted">${short(l.topics[0] ?? 'anonymous')}</span>`} <span class="muted">from</span> ${addr(l.address)}${l.topics.length > 1 ? ` <span class="mono muted">${l.topics.slice(1).map(esc).join(', ')}</span>` : ''}</div>`).join('');
+function ecdsaBanner(e, from) {
+  if (e.disabledInTx) return `<div class="card" style="margin-top:14px;border-color:#7f1d1d">${ecdsaPill} <b>This transaction permanently disabled the ECDSA key of ${addr(from)}</b><div class="muted" style="margin-top:6px">EIP-7851 SETSELFDELEGATE rewrote its delegation indicator to <span class="mono">0xef0101‖delegate</span>. The protocol adds nothing to the receipt; the signals are the code prefix and the delegate’s <span class="mono">ECDSADisabled()</span> event. From now on the node rejects ECDSA-signed txs from this account (they never reach a block), skips its 7702 authorizations, and it can only send post-quantum frame transactions.</div></div>`;
+  if (e.senderNow?.ecdsaDisabled) return `<div class="card" style="margin-top:14px">${ecdsaPill} <span class="muted">The sender has since disabled its ECDSA key (current state).</span></div>`;
+  return '';
+}
 const copy = (v) => `<button onclick="navigator.clipboard.writeText('${v}');this.textContent='copied'" style="margin-left:6px;background:none;border:1px solid var(--line);color:var(--muted);border-radius:6px;font-size:11px;cursor:pointer;padding:1px 6px">copy</button>`;
 
 async function api(path) {
@@ -156,7 +164,15 @@ async function block(id) {
 
 async function address(a) {
   const d = await api(`address/${a}`);
-  return `<h1>${d.isPQAccount ? '<span class="pill t6">◆ Post-quantum account</span>' : d.codeSize ? '<span class="pill tx">Contract</span>' : '<span class="pill tx">Account</span>'} ${esc(d.label ?? 'Address')}</h1>
+  const g = d.delegation;
+  const kind = d.isPQAccount ? '<span class="pill t6">◆ Post-quantum account</span>' : g ? '<span class="pill tx">EIP-7702 account</span>' : d.codeSize ? '<span class="pill tx">Contract</span>' : '<span class="pill tx">Account</span>';
+  const delegation = g ? `<h2>EIP-7702 delegation</h2><div class="card kv">
+      <div class="k">Delegate</div><div class="v">${addr(g.delegate, g.delegateLabel)}</div>
+      <div class="k">Indicator</div><div class="v mono">${g.prefix} <span class="muted">${g.ecdsaDisabled ? '(EIP-7851 ECDSA-disabled)' : '(EIP-7702)'}</span></div>
+      <div class="k">Post-quantum key</div><div class="v mono">${g.pqKeyHash ? `${g.pqKeyHash} <span class="muted">keccak256(ML-DSA-44 public key), pqKeyHash()</span>` : '<span class="muted">none registered</span>'}</div>
+      <div class="k">ECDSA key</div><div class="v">${g.ecdsaDisabled ? `${ecdsaPill}${g.disabledAt ? ` <span class="muted">in</span> ${txLink(g.disabledAt.hash)} <span class="muted">block</span> ${blockLink(g.disabledAt.blockNumber)}` : ''}<div class="muted" style="margin-top:4px">ECDSA-signed transactions from this account are rejected by the node, so they never appear here. Its 7702 authorizations are skipped.</div>` : '<span class="pill ok">active</span> <span class="muted">the original key can still sign transactions</span>'}</div>
+    </div>` : '';
+  return `<h1>${kind} ${esc(d.label ?? 'Address')} ${g?.ecdsaDisabled ? ecdsaPill : ''}</h1>
     <div class="sub">${d.address}${copy(d.address)}</div>
     <div class="grid stats" style="margin-top:18px">
       <div class="card stat"><div class="k">Balance</div><div class="v" title="${eth(d.balance)} ETH">${(+eth(d.balance)).toLocaleString(undefined, { maximumFractionDigits: 6 })} <small class="muted">ETH</small></div></div>
@@ -164,6 +180,7 @@ async function address(a) {
       <div class="card stat"><div class="k">Code</div><div class="v">${d.codeSize ? `${num(d.codeSize)} B` : 'none'}</div></div>
       <div class="card stat"><div class="k">Transactions</div><div class="v">${d.txs.length}</div></div>
     </div>
+    ${delegation}
     <h2>Transactions</h2><div class="card" style="padding:4px 8px">${txTable(d.txs)}</div>
     ${d.codeSize ? `<h2>Runtime code</h2><div class="bytes">${d.code}</div>` : ''}`;
 }
@@ -179,14 +196,19 @@ async function tx(hash) {
     <div class="card kv" style="margin-top:18px">
       <div class="k">Block</div><div class="v">${blockLink(t.blockNumber)} <span class="muted">${t.timestamp ? new Date(t.timestamp * 1000).toLocaleString() : ''} (${ago(t.timestamp)})</span></div>
       <div class="k">Sender</div><div class="v">${addr(t.from, t.fromLabel)} <span class="muted">nonce ${t.nonce}${t.nonceKeys ? ` · nonce keys [${t.nonceKeys.join(', ')}]` : ''}</span></div>
-      <div class="k">Gas payer</div><div class="v">${addr(t.payer)}${t.payer === t.from ? ' <span class="muted">(self-paid, approved in VERIFY)</span>' : ''}</div>
+      <div class="k">Gas payer</div><div class="v">${addr(t.payer)}${t.payer === t.from && t.type === 6 ? ' <span class="muted">(self-paid, approved in VERIFY)</span>' : ''}</div>
       <div class="k">Value</div><div class="v mono">${eth(t.value)} ETH</div>
       <div class="k">Fee</div><div class="v mono">${eth(t.fee)} ETH <span class="muted">(${num(t.fee)} wei)</span> <span class="muted">= ${num(t.gasUsed)} gas × ${gwei(t.effectiveGasPrice)}</span></div>
       <div class="k">Gas used / limit</div><div class="v mono">${num(t.gasUsed)} / ${num(t.gasLimit)}</div>
       ${t.maxFeePerGas != null ? `<div class="k">Max fee / priority</div><div class="v mono">${gwei(t.maxFeePerGas)} / ${gwei(t.maxPriorityFeePerGas)}</div>` : ''}
       <div class="k">Raw size</div><div class="v mono">${num(t.rawSize)} bytes</div>
     </div>`;
-  if (t.type !== 6) return `${head}${overview}<h2>Input</h2><div class="bytes">${t.input}</div><h2>Raw</h2><div class="bytes">${t.raw}</div>`;
+  const banner = ecdsaBanner(t.ecdsa, t.from);
+  if (t.type !== 6) {
+    const auths = t.authorizations.length ? `<h2>Authorization list (EIP-7702)</h2><div class="card" style="padding:4px 8px"><table><thead><tr><th>#</th><th>Delegate</th><th>Chain</th><th>Nonce</th></tr></thead><tbody>${t.authorizations.map((a, i) => `<tr><td>${i}</td><td>${addr(a.address, a.addressLabel)}</td><td>${a.chainId || 'any'}</td><td>${a.nonce}</td></tr>`).join('')}</tbody></table></div>` : '';
+    const logs = t.logs.length ? `<h2>Logs (${t.logs.length})</h2><div class="card">${logsHtml(t.logs)}</div>` : '';
+    return `${head}${banner}${overview}${auths}<h2>Input</h2>${t.inputDecoded ? `<div style="margin-bottom:8px">${callText(t.inputDecoded)}</div>` : ''}<div class="bytes">${t.input}</div>${logs}<h2>Raw</h2><div class="bytes">${t.raw}</div>`;
+  }
 
   const pq = t.signatures.find((s) => s.algorithm);
   const flow = `<div class="flow">${t.frames.map((f) => `<div class="step" style="--c:${MODE_COLORS[f.modeName]}"><b>${f.index} · ${f.modeName}</b>${esc(f.describe)}<br/>${statusPill(f.receipt?.status)} <small>${f.receipt ? `${num(f.receipt.gasUsed)} gas` : ''}</small></div>`).join('')}</div>`;
@@ -214,8 +236,8 @@ async function tx(hash) {
         ${f.value !== '0' ? `<div class="k">Value</div><div class="v mono">${eth(f.value)} ETH</div>` : ''}
         <div class="k">Execution gas</div><div class="v mono">${f.receipt ? `${num(used)} used of ` : ''}${num(f.executionGas)}<div class="gasbar"><span style="width:${Math.min(100, (100 * used) / Math.max(1, f.executionGas))}%"></span></div></div>
         <div class="k">State gas</div><div class="v mono">${f.receipt ? `${num(f.receipt.stateGasUsed)} used of ` : ''}${num(f.stateGas)}</div>
-        <div class="k">Data</div><div class="v mono">${f.dataSize ? `${esc(f.data)} <span class="muted">(${f.dataSize} B)</span>` : '<span class="muted">empty</span>'}</div>
-        ${f.logs.length ? `<div class="k">Logs</div><div class="v mono">${f.logs.length} log(s)</div>` : ''}
+        <div class="k">Data</div><div class="v mono">${f.dataDecoded ? `${callText(f.dataDecoded)}<br/>` : ''}${f.dataSize ? `${esc(f.data)} <span class="muted">(${f.dataSize} B)</span>` : '<span class="muted">empty</span>'}</div>
+        ${f.logs.length ? `<div class="k">Logs</div><div class="v">${logsHtml(f.logs)}</div>` : ''}
       </div></div>`;
   }).join('')}</div>`;
 
@@ -233,7 +255,7 @@ async function tx(hash) {
       <details><summary>Signature (${num(s.signatureSize)} bytes)</summary><div class="bytes sig">${s.signature}</div></details>` : ''}
   </div>`).join('');
 
-  return `${head}
+  return `${head}${banner}
     <h2>Execution flow</h2>${flow}
     <h2>Proof</h2>${checks}
     ${overview}
