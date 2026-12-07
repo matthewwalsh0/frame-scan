@@ -1,0 +1,13 @@
+{
+  "name": "frame-scan",
+  "private": true,
+  "type": "module",
+  "description": "Standalone EIP-8141 (type 0x06) block explorer. Shares no code with the wallet.",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "@noble/hashes": "2.4.0",
+    "@noble/post-quantum": "0.7.1"
+  }
+}

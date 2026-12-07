@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Frame Scan · EIP-8141 explorer</title>
+<style>
+  :root {
+    --bg: #0b0d12; --panel: #12151c; --panel2: #181c25; --line: #232837; --text: #e6e9f0;
+    --muted: #8a93a6; --accent: #7c5cff; --accent2: #22d3ee; --ok: #22c55e; --bad: #ef4444; --warn: #f59e0b;
+    --default: #f59e0b; --verify: #7c5cff; --sender: #22d3ee; --post: #ec4899;
+    --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: radial-gradient(1200px 600px at 10% -10%, #1b1540 0, transparent 60%), radial-gradient(900px 500px at 110% 0, #0b2a3a 0, transparent 55%), var(--bg); color: var(--text); font: 14px/1.5 Inter, system-ui, -apple-system, sans-serif; min-height: 100vh; }
+  a { color: var(--accent2); text-decoration: none; } a:hover { text-decoration: underline; }
+  header { display: flex; align-items: center; gap: 24px; padding: 16px 32px; border-bottom: 1px solid var(--line); background: rgba(11,13,18,.7); backdrop-filter: blur(8px); position: sticky; top: 0; z-index: 5; }
+  .logo { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; color: var(--text); }
+  .logo-mark { width: 28px; height: 28px; border-radius: 8px; background: conic-gradient(from 200deg, var(--default), var(--verify), var(--sender), var(--default)); display: grid; place-items: center; font-size: 13px; color: #0b0d12; font-weight: 800; }
+  .logo small { color: var(--muted); font-weight: 500; font-size: 12px; margin-left: 4px; }
+  form { flex: 1; max-width: 640px; }
+  input { width: 100%; padding: 10px 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); color: var(--text); font: 13px var(--mono); outline: none; }
+  input:focus { border-color: var(--accent); }
+  .net { margin-left: auto; color: var(--muted); font-size: 12px; display: flex; align-items: center; gap: 8px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 10px var(--ok); }
+  main { max-width: 1180px; margin: 0 auto; padding: 28px 32px 80px; }
+  h1 { font-size: 22px; margin: 0 0 4px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  h2 { font-size: 15px; margin: 28px 0 12px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .06em; }
+  .sub { color: var(--muted); font: 13px var(--mono); word-break: break-all; }
+  .grid { display: grid; gap: 14px; }
+  .stats { grid-template-columns: repeat(4, 1fr); margin-bottom: 8px; }
+  .card { background: linear-gradient(180deg, var(--panel2), var(--panel)); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; }
+  .stat .k { color: var(--muted); font-size: 12px; } .stat .v { font-size: 22px; font-weight: 700; margin-top: 2px; }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; color: var(--muted); font-weight: 500; font-size: 12px; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+  td { padding: 10px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  tr:last-child td { border-bottom: 0; }
+  tbody tr:hover { background: rgba(124,92,255,.05); }
+  .mono { font-family: var(--mono); font-size: 12.5px; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600; border: 1px solid; white-space: nowrap; }
+  .t6 { color: #c4b5fd; border-color: #4c3a99; background: #1c1640; }
+  .tx { color: var(--muted); border-color: var(--line); background: var(--panel2); }
+  .ok { color: var(--ok); border-color: #14532d; background: #0b2416; }
+  .bad { color: var(--bad); border-color: #7f1d1d; background: #2a0c0c; }
+  .skip { color: var(--warn); border-color: #78350f; background: #2a1a06; }
+  .m-DEFAULT { color: var(--default); border-color: #78350f; background: #2a1a06; }
+  .m-VERIFY { color: #c4b5fd; border-color: #4c3a99; background: #1c1640; }
+  .m-SENDER { color: var(--accent2); border-color: #155e75; background: #082630; }
+  .m-POST_TX { color: var(--post); border-color: #831843; background: #2a0a1a; }
+  .modes { display: inline-flex; gap: 3px; } .modes i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+  .kv { display: grid; grid-template-columns: 190px 1fr; gap: 0; }
+  .kv > div { padding: 10px 0; border-bottom: 1px solid var(--line); }
+  .kv > div:nth-last-child(-n+2) { border-bottom: 0; }
+  .kv .k { color: var(--muted); }
+  .kv .v { word-break: break-all; }
+  .frames { display: grid; gap: 14px; }
+  .frame { position: relative; border-left: 4px solid var(--c); padding-left: 18px; }
+  .frame-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+  .frame-head .idx { font: 700 12px var(--mono); color: var(--muted); }
+  .frame-head .desc { font-weight: 600; }
+  .gasbar { height: 6px; border-radius: 4px; background: var(--line); overflow: hidden; margin-top: 4px; width: 220px; }
+  .gasbar span { display: block; height: 100%; background: var(--c); }
+  .flow { display: flex; align-items: stretch; gap: 0; margin: 6px 0 4px; overflow-x: auto; }
+  .flow .step { flex: 1; min-width: 160px; padding: 12px 14px; border: 1px solid var(--line); background: var(--panel); position: relative; }
+  .flow .step:first-child { border-radius: 12px 0 0 12px; } .flow .step:last-child { border-radius: 0 12px 12px 0; }
+  .flow .step + .step { border-left: 0; }
+  .flow .step b { display: block; color: var(--c); font-size: 12px; letter-spacing: .05em; }
+  .flow .step small { color: var(--muted); }
+  .checks { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 10px; }
+  .check { display: flex; gap: 10px; align-items: flex-start; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel); }
+  .check .ic { width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font-weight: 800; flex: none; font-size: 12px; }
+  .check.pass .ic { background: #0b2416; color: var(--ok); border: 1px solid #14532d; }
+  .check.fail .ic { background: #2a0c0c; color: var(--bad); border: 1px solid #7f1d1d; }
+  .check small { color: var(--muted); display: block; }
+  .bytes { font: 11.5px/1.55 var(--mono); color: #b6bdd0; background: #0a0c11; border: 1px solid var(--line); border-radius: 10px; padding: 12px; max-height: 160px; overflow: auto; word-break: break-all; }
+  .bytes.pk { border-left: 3px solid var(--accent2); } .bytes.sig { border-left: 3px solid var(--accent); }
+  .sigmap { display: flex; height: 26px; border-radius: 8px; overflow: hidden; margin: 8px 0 14px; font: 600 11px var(--mono); }
+  .sigmap div { display: grid; place-items: center; color: #0b0d12; }
+  details summary { cursor: pointer; color: var(--muted); margin: 8px 0; }
+  .muted { color: var(--muted); }
+  .hero-ok { display: inline-flex; align-items: center; gap: 8px; }
+  .err { color: var(--bad); padding: 20px; }
+  .empty { color: var(--muted); padding: 18px; text-align: center; }
+  @media (max-width: 800px) { .stats { grid-template-columns: repeat(2, 1fr); } .kv { grid-template-columns: 1fr; } header { flex-wrap: wrap; } }
+</style>
+</head>
+<body>
+<header>
+  <a class="logo" href="#/"><span class="logo-mark">F</span>Frame Scan<small>EIP-8141 · local devnet</small></a>
+  <form id="search"><input id="q" placeholder="Search by tx hash / address / block number" autocomplete="off" /></form>
+  <div class="net"><span class="dot"></span><span id="net">connecting…</span></div>
+</header>
+<main id="app"><div class="empty">Loading…</div></main>
+<script>
+const MODE_COLORS = { DEFAULT: 'var(--default)', VERIFY: 'var(--verify)', SENDER: 'var(--sender)', POST_TX: 'var(--post)' };
+const $app = document.getElementById('app');
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+const short = (h, n = 6) => (h && h.length > 2 * n + 4 ? `${h.slice(0, n + 2)}…${h.slice(-n)}` : h ?? '');
+const eth = (wei) => { const s = BigInt(wei).toString().padStart(19, '0'); const v = `${s.slice(0, -18)}.${s.slice(-18)}`.replace(/\.?0+$/, ''); return v === '' ? '0' : v; };
+const gwei = (wei) => (Number(wei) < 1e6 ? `${num(wei)} wei` : `${(Number(wei) / 1e9).toLocaleString(undefined, { maximumFractionDigits: 9 })} gwei`);
+const num = (n) => Number(n).toLocaleString();
+const ago = (ts) => { if (!ts) return ''; const s = Math.max(0, Math.floor(Date.now() / 1000 - ts)); return s < 60 ? `${s}s ago` : s < 3600 ? `${Math.floor(s / 60)}m ago` : s < 86400 ? `${Math.floor(s / 3600)}h ago` : `${Math.floor(s / 86400)}d ago`; };
+const addr = (a, label) => a ? `<a class="mono" href="#/address/${a}" title="${a}">${label ? `${esc(label)} <span class="muted">${short(a, 4)}</span>` : short(a)}</a>` : '<span class="muted">—</span>';
+const txLink = (h, n = 8) => `<a class="mono" href="#/tx/${h}" title="${h}">${short(h, n)}</a>`;
+const blockLink = (n) => n == null ? '<span class="muted">pending</span>' : `<a href="#/block/${n}">#${num(n)}</a>`;
+const typePill = (t) => t === 6 ? '<span class="pill t6">◆ Frame 0x06</span>' : `<span class="pill tx">Type ${t}</span>`;
+const modeDots = (modes) => `<span class="modes" title="${modes.join(' → ')}">${modes.map((m) => `<i style="background:${MODE_COLORS[m]}"></i>`).join('')}</span>`;
+const statusPill = (s) => s === 1 ? '<span class="pill ok">✓ Success</span>' : s === 2 ? '<span class="pill skip">↷ Skipped</span>' : s === 0 ? '<span class="pill bad">✕ Failed</span>' : '<span class="pill tx">Pending</span>';
+const copy = (v) => `<button onclick="navigator.clipboard.writeText('${v}');this.textContent='copied'" style="margin-left:6px;background:none;border:1px solid var(--line);color:var(--muted);border-radius:6px;font-size:11px;cursor:pointer;padding:1px 6px">copy</button>`;
+
+async function api(path) {
+  const res = await fetch(`/api/${path}`);
+  const json = await res.json();
+  if (json.error) throw new Error(json.error);
+  return json;
+}
+
+function txTable(txs) {
+  if (!txs.length) return '<div class="empty">No transactions</div>';
+  return `<table><thead><tr><th>Tx hash</th><th>Type</th><th>Frames</th><th>Block</th><th>From</th><th>To</th><th style="text-align:right">Value</th></tr></thead><tbody>
+    ${txs.map((t) => `<tr><td>${txLink(t.hash)}</td><td>${typePill(t.type)}</td><td>${t.type === 6 ? `${modeDots(t.frameModes)} <span class="muted">${t.frameCount}</span>` : '<span class="muted">—</span>'}</td><td>${blockLink(t.blockNumber)} <span class="muted">${ago(t.timestamp)}</span></td><td>${addr(t.from, t.fromLabel)}</td><td>${addr(t.to, t.toLabel)}</td><td class="mono" style="text-align:right">${eth(t.value)} ETH</td></tr>`).join('')}
+  </tbody></table>`;
+}
+
+async function home() {
+  const d = await api('home');
+  document.getElementById('net').textContent = `chain ${d.chainId} · ${d.rpc}`;
+  return `
+    <div class="grid stats">
+      <div class="card stat"><div class="k">Latest block</div><div class="v">#${num(d.latest)}</div></div>
+      <div class="card stat"><div class="k">Transactions</div><div class="v">${num(d.txCount)}</div></div>
+      <div class="card stat"><div class="k">Frame transactions (0x06)</div><div class="v" style="color:#c4b5fd">${num(d.frameTxCount)}</div></div>
+      <div class="card stat"><div class="k">Chain ID</div><div class="v">${d.chainId}</div></div>
+    </div>
+    <h2>Latest transactions</h2>
+    <div class="card" style="padding:4px 8px">${txTable(d.txs)}</div>
+    <h2>Recent blocks with transactions</h2>
+    <div class="card" style="padding:4px 8px"><table><thead><tr><th>Block</th><th>Age</th><th>Txs</th><th>Gas used</th><th>Base fee</th><th>Hash</th></tr></thead><tbody>
+      ${d.recentBlocks.map((b) => `<tr><td>${blockLink(b.number)}</td><td class="muted">${ago(b.timestamp)}</td><td>${b.txCount}${b.frameTxCount ? ` <span class="pill t6">${b.frameTxCount} frame</span>` : ''}</td><td class="mono">${num(b.gasUsed)}</td><td class="mono">${gwei(b.baseFee)}</td><td class="mono muted">${short(b.hash)}</td></tr>`).join('')}
+    </tbody></table></div>`;
+}
+
+async function block(id) {
+  const b = await api(`block/${id}`);
+  return `<h1>Block #${num(b.number)}</h1><div class="sub">${b.hash}</div>
+    <div class="card kv" style="margin-top:18px">
+      <div class="k">Timestamp</div><div class="v">${new Date(b.timestamp * 1000).toLocaleString()} <span class="muted">(${ago(b.timestamp)})</span></div>
+      <div class="k">Transactions</div><div class="v">${b.txCount}</div>
+      <div class="k">Gas used / limit</div><div class="v mono">${num(b.gasUsed)} / ${num(b.gasLimit)}</div>
+      <div class="k">Base fee</div><div class="v mono">${gwei(b.baseFee)}</div>
+      <div class="k">Parent</div><div class="v mono"><a href="#/block/${b.number - 1}">${b.parentHash}</a></div>
+      <div class="k">Navigate</div><div class="v"><a href="#/block/${b.number - 1}">← #${b.number - 1}</a> · <a href="#/block/${b.number + 1}">#${b.number + 1} →</a></div>
+    </div>
+    <h2>Transactions</h2><div class="card" style="padding:4px 8px">${txTable(b.txs)}</div>`;
+}
+
+async function address(a) {
+  const d = await api(`address/${a}`);
+  return `<h1>${d.isPQAccount ? '<span class="pill t6">◆ Post-quantum account</span>' : d.codeSize ? '<span class="pill tx">Contract</span>' : '<span class="pill tx">Account</span>'} ${esc(d.label ?? 'Address')}</h1>
+    <div class="sub">${d.address}${copy(d.address)}</div>
+    <div class="grid stats" style="margin-top:18px">
+      <div class="card stat"><div class="k">Balance</div><div class="v" title="${eth(d.balance)} ETH">${(+eth(d.balance)).toLocaleString(undefined, { maximumFractionDigits: 6 })} <small class="muted">ETH</small></div></div>
+      <div class="card stat"><div class="k">Nonce</div><div class="v">${d.nonce}</div></div>
+      <div class="card stat"><div class="k">Code</div><div class="v">${d.codeSize ? `${num(d.codeSize)} B` : 'none'}</div></div>
+      <div class="card stat"><div class="k">Transactions</div><div class="v">${d.txs.length}</div></div>
+    </div>
+    <h2>Transactions</h2><div class="card" style="padding:4px 8px">${txTable(d.txs)}</div>
+    ${d.codeSize ? `<h2>Runtime code</h2><div class="bytes">${d.code}</div>` : ''}`;
+}
+
+function check(pass, title, detail) {
+  return `<div class="check ${pass ? 'pass' : 'fail'}"><div class="ic">${pass ? '✓' : '✕'}</div><div><b>${title}</b><small>${detail}</small></div></div>`;
+}
+
+async function tx(hash) {
+  const t = await api(`tx/${hash}`);
+  const head = `<h1>Transaction ${typePill(t.type)} ${statusPill(t.receiptStatus)}</h1><div class="sub">${t.hash}${copy(t.hash)}</div>`;
+  const overview = `
+    <div class="card kv" style="margin-top:18px">
+      <div class="k">Block</div><div class="v">${blockLink(t.blockNumber)} <span class="muted">${t.timestamp ? new Date(t.timestamp * 1000).toLocaleString() : ''} (${ago(t.timestamp)})</span></div>
+      <div class="k">Sender</div><div class="v">${addr(t.from, t.fromLabel)} <span class="muted">nonce ${t.nonce}${t.nonceKeys ? ` · nonce keys [${t.nonceKeys.join(', ')}]` : ''}</span></div>
+      <div class="k">Gas payer</div><div class="v">${addr(t.payer)}${t.payer === t.from ? ' <span class="muted">(self-paid, approved in VERIFY)</span>' : ''}</div>
+      <div class="k">Value</div><div class="v mono">${eth(t.value)} ETH</div>
+      <div class="k">Fee</div><div class="v mono">${eth(t.fee)} ETH <span class="muted">(${num(t.fee)} wei)</span> <span class="muted">= ${num(t.gasUsed)} gas × ${gwei(t.effectiveGasPrice)}</span></div>
+      <div class="k">Gas used / limit</div><div class="v mono">${num(t.gasUsed)} / ${num(t.gasLimit)}</div>
+      ${t.maxFeePerGas != null ? `<div class="k">Max fee / priority</div><div class="v mono">${gwei(t.maxFeePerGas)} / ${gwei(t.maxPriorityFeePerGas)}</div>` : ''}
+      <div class="k">Raw size</div><div class="v mono">${num(t.rawSize)} bytes</div>
+    </div>`;
+  if (t.type !== 6) return `${head}${overview}<h2>Input</h2><div class="bytes">${t.input}</div><h2>Raw</h2><div class="bytes">${t.raw}</div>`;
+
+  const pq = t.signatures.find((s) => s.algorithm);
+  const flow = `<div class="flow">${t.frames.map((f) => `<div class="step" style="--c:${MODE_COLORS[f.modeName]}"><b>${f.index} · ${f.modeName}</b>${esc(f.describe)}<br/>${statusPill(f.receipt?.status)} <small>${f.receipt ? `${num(f.receipt.gasUsed)} gas` : ''}</small></div>`).join('')}</div>`;
+
+  const checks = `<div class="checks">
+    ${check(t.receiptStatus === 1, 'Included & succeeded', `block #${t.blockNumber}, ${t.frames.filter((f) => f.receipt?.status === 1).length}/${t.frames.length} frames succeeded`)}
+    ${pq ? check(pq.verifies, 'ML-DSA-44 signature valid', 'verified independently with @noble/post-quantum over the sig hash we recompute from raw bytes') : ''}
+    ${pq ? check(!pq.tamperedVerifies, 'Rejects tampered hash', 'negative control: flipping 1 bit of the sig hash fails verification') : ''}
+    ${pq ? check(pq.derivedAddressMatchesSender, 'Public key ↔ sender', `CREATE2 with init code read from the on-chain factory = ${short(pq.derivedAddress, 4)}`) : ''}
+    ${pq ? check(pq.committedKeyHashMatches, 'Key committed on-chain', `keccak256(pk) equals the key hash stored in the account’s deployed code`) : ''}
+    ${pq && pq.deployFrameKeyHashMatches !== null ? check(pq.deployFrameKeyHashMatches, 'Deploy frame binds key', 'factory deploy frame data = keccak256(pk)') : ''}
+    ${check(t.checks.reencodeMatchesRaw, 'Decoding is lossless', 'independent RLP decoder: re-encoding equals the raw bytes from the node')}
+    ${check(t.checks.hashMatches, 'Tx hash recomputed', 'keccak256(raw) equals the node’s tx hash')}
+    ${check(t.checks.nodeAgrees, 'Node agrees', 'our decoding of the raw bytes matches the node’s JSON fields')}
+  </div>`;
+
+  const frames = `<div class="frames">${t.frames.map((f) => {
+    const c = MODE_COLORS[f.modeName];
+    const used = f.receipt ? f.receipt.executionGasUsed : 0;
+    return `<div class="card frame" style="--c:${c}">
+      <div class="frame-head"><span class="idx">FRAME ${f.index}</span><span class="pill m-${f.modeName}">${f.modeName}</span>${statusPill(f.receipt?.status)}<span class="desc">${esc(f.describe)}</span></div>
+      <div class="kv">
+        <div class="k">Target</div><div class="v">${addr(f.target, f.targetLabel)}${f.targetIsSender ? ' <span class="muted">(null → tx.sender)</span>' : ''}</div>
+        <div class="k">Flags</div><div class="v mono">0x${f.flags.toString(16)}${f.approval ? ` <span class="muted">approve ${f.approval}</span>` : ''}${f.atomicBatch ? ' <span class="pill tx">atomic batch</span>' : ''}</div>
+        ${f.value !== '0' ? `<div class="k">Value</div><div class="v mono">${eth(f.value)} ETH</div>` : ''}
+        <div class="k">Execution gas</div><div class="v mono">${f.receipt ? `${num(used)} used of ` : ''}${num(f.executionGas)}<div class="gasbar"><span style="width:${Math.min(100, (100 * used) / Math.max(1, f.executionGas))}%"></span></div></div>
+        <div class="k">State gas</div><div class="v mono">${f.receipt ? `${num(f.receipt.stateGasUsed)} used of ` : ''}${num(f.stateGas)}</div>
+        <div class="k">Data</div><div class="v mono">${f.dataSize ? `${esc(f.data)} <span class="muted">(${f.dataSize} B)</span>` : '<span class="muted">empty</span>'}</div>
+        ${f.logs.length ? `<div class="k">Logs</div><div class="v mono">${f.logs.length} log(s)</div>` : ''}
+      </div></div>`;
+  }).join('')}</div>`;
+
+  const sigs = t.signatures.map((s) => `<div class="card">
+    <div class="frame-head"><span class="idx">SIGNATURE ${s.index}</span><span class="pill t6">${s.schemeName}</span>${s.algorithm ? `<span class="pill ok">${s.algorithm}</span>` : ''}<span class="muted">${num(s.size)} bytes · signer ${s.signer === '0x' ? 'empty' : s.signer} · msg ${s.messageIsSigHash ? 'empty → canonical sig hash' : s.message}</span></div>
+    ${s.algorithm ? `
+      <div class="sigmap"><div style="flex:${s.publicKeySize};background:var(--accent2)">public key · ${num(s.publicKeySize)} B</div><div style="flex:${s.signatureSize};background:var(--accent)">signature · ${num(s.signatureSize)} B</div></div>
+      <div class="kv">
+        <div class="k">Signed message</div><div class="v mono">${t.sigHash} <span class="muted">(keccak256 of the tx with empty-msg signature bytes elided)</span></div>
+        <div class="k">keccak256(public key)</div><div class="v mono">${s.keyHash}</div>
+        <div class="k">Derived account</div><div class="v">${addr(s.derivedAddress)} ${s.derivedAddressMatchesSender ? '<span class="pill ok">= sender</span>' : '<span class="pill bad">≠ sender</span>'}</div>
+        <div class="k">Local verification</div><div class="v">${s.verifies ? '<span class="pill ok">✓ valid</span>' : '<span class="pill bad">✕ invalid</span>'} <span class="muted">on-chain: VERIFY frame → ML-DSA-44 precompile 0x12</span></div>
+      </div>
+      <details><summary>Public key (${num(s.publicKeySize)} bytes)</summary><div class="bytes pk">${s.publicKey}</div></details>
+      <details><summary>Signature (${num(s.signatureSize)} bytes)</summary><div class="bytes sig">${s.signature}</div></details>` : ''}
+  </div>`).join('');
+
+  return `${head}
+    <h2>Execution flow</h2>${flow}
+    <h2>Proof</h2>${checks}
+    ${overview}
+    <h2>Frames (${t.frames.length})</h2>${frames}
+    <h2>Signatures (${t.signatures.length})</h2>${sigs}
+    <h2>Raw transaction</h2><details><summary>${num(t.rawSize)} bytes · 0x06 ‖ rlp([chain_id, nonce, sender, frames, signatures, fees, blob_hashes])</summary><div class="bytes">${t.raw}</div></details>`;
+}
+
+async function route() {
+  const [, page, arg] = location.hash.replace(/^#/, '').split('/');
+  window.scrollTo(0, 0);
+  try {
+    $app.innerHTML = '<div class="empty">Loading…</div>';
+    $app.innerHTML = page === 'tx' ? await tx(arg) : page === 'block' ? await block(arg) : page === 'address' ? await address(arg) : await home();
+    if (!page) document.title = 'Frame Scan · EIP-8141 explorer';
+  } catch (e) {
+    $app.innerHTML = `<div class="card err">${esc(e.message)}</div>`;
+  }
+}
+
+document.getElementById('search').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try { location.hash = `#/${(await api(`search/${encodeURIComponent(document.getElementById('q').value)}`)).route}`; }
+  catch (err) { $app.innerHTML = `<div class="card err">${esc(err.message)}</div>`; }
+});
+window.addEventListener('hashchange', route);
+api('home').then((d) => { document.getElementById('net').textContent = `chain ${d.chainId} · ${d.rpc}`; }).catch(() => {});
+route();
+</script>
+</body>
+</html>

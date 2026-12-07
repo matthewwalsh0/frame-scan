@@ -1,0 +1,421 @@
+// Frame Scan: a standalone local block explorer with EIP-8141 (type 0x06) support.
+// Decodes frame transactions from the node's raw bytes with its own RLP/EIP-8141
+// codec and verifies ML-DSA-44 signatures independently. Shares no code with the wallet.
+//
+// Usage: npm start   → http://127.0.0.1:8780   (env: RPC, PORT, PQ_FACTORY)
+import { keccak_256 } from '@noble/hashes/sha3.js';
+import { ml_dsa44 } from '@noble/post-quantum/ml-dsa.js';
+import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { join } from 'node:path';
+
+import { decodeFrameTx, fromHex, hex, MODES, reencode, SCHEMES, sigHash, txHash } from './lib/frame-tx.mjs';
+
+const ML_DSA_44_PUBLIC_KEY_BYTES = 1312;
+const ML_DSA_44_SIGNATURE_BYTES = 2420;
+const PORT = Number(process.env.PORT ?? 8780);
+const PQ_FACTORY = (process.env.PQ_FACTORY ?? '0x00000000000000000000000000000000008141f0').toLowerCase();
+const RPC = process.env.RPC ?? 'http://127.0.0.1:8545';
+const SCAN_DEPTH = 20_000;
+
+const KNOWN = {
+  '0x0000000000000000000000000000000000000012': 'ML-DSA-44 precompile',
+  '0x000000000000000000000000000000000000dead': 'Burn (0xdEaD)',
+  '0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266': 'Faucet (dev key 0)',
+  [PQ_FACTORY]: 'PQ Account Factory',
+};
+
+const blockCache = new Map();
+const decodedCache = new Map();
+
+createServer(async (req, res) => {
+  const url = new URL(req.url ?? '/', 'http://x');
+  try {
+    if (!url.pathname.startsWith('/api/')) {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(readFileSync(join(import.meta.dirname, 'index.html'), 'utf8'));
+      return;
+    }
+    const [, , route, arg] = url.pathname.split('/');
+    const body = await handle(route, decodeURIComponent(arg ?? ''));
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(body, (_k, v) => (typeof v === 'bigint' ? v.toString() : v)));
+  } catch (error) {
+    res.writeHead(500, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: String(error?.message ?? error) }));
+  }
+}).listen(PORT, '127.0.0.1', () => console.log(`Frame Scan on http://127.0.0.1:${PORT} (rpc ${RPC})`));
+
+async function handle(route, arg) {
+  switch (route) {
+    case 'home':
+      return await getHome();
+    case 'block':
+      return await getBlock(arg);
+    case 'tx':
+      return await getTransaction(arg.toLowerCase());
+    case 'address':
+      return await getAddress(arg.toLowerCase());
+    case 'search':
+      return await search(arg.trim());
+    default:
+      throw new Error(`Unknown route ${route}`);
+  }
+}
+
+async function getHome() {
+  const [head, chainId] = await Promise.all([rpc('eth_blockNumber', []), rpc('eth_chainId', [])]);
+  const latest = Number(head);
+  const blocks = await getBlocks(Math.max(0, latest - SCAN_DEPTH), latest);
+  const txs = blocks.flatMap((b) => b.transactions.map((t) => summarize(t, b))).reverse();
+  return {
+    chainId: Number(chainId),
+    frameTxCount: txs.filter((t) => t.type === 6).length,
+    latest,
+    recentBlocks: blocks.filter((b) => b.transactions.length).slice(-12).reverse().map(blockSummary),
+    rpc: RPC,
+    txCount: txs.length,
+    txs: txs.slice(0, 50),
+  };
+}
+
+async function getBlock(arg) {
+  const number = /^0x[0-9a-f]{64}$/iu.test(arg) ? Number((await rpc('eth_getBlockByHash', [arg, false])).number) : Number(arg);
+  const block = await getBlockByNumber(number);
+  await decodeFrameTxs([block]);
+  return {
+    ...blockSummary(block),
+    parentHash: block.parentHash,
+    stateRoot: block.stateRoot,
+    txs: block.transactions.map((t) => summarize(t, block)),
+  };
+}
+
+async function getAddress(address) {
+  const [balance, code, nonce, head] = await Promise.all([
+    rpc('eth_getBalance', [address, 'latest']),
+    rpc('eth_getCode', [address, 'latest']),
+    rpc('eth_getTransactionCount', [address, 'latest']),
+    rpc('eth_blockNumber', []),
+  ]);
+  const latest = Number(head);
+  const blocks = await getBlocks(Math.max(0, latest - SCAN_DEPTH), latest);
+  const txs = blocks
+    .flatMap((b) => b.transactions.filter((t) => involves(t, address)).map((t) => summarize(t, b)))
+    .reverse();
+  return {
+    address,
+    balance: BigInt(balance),
+    code,
+    codeSize: (code.length - 2) / 2,
+    isPQAccount: txs.some((t) => t.type === 6 && t.from === address),
+    label: KNOWN[address] ?? null,
+    nonce: Number(nonce),
+    txs,
+  };
+}
+
+async function search(q) {
+  if (/^0x[0-9a-f]{64}$/iu.test(q)) {
+    if (await rpc('eth_getTransactionByHash', [q])) return { route: `tx/${q.toLowerCase()}` };
+    return { route: `block/${q}` };
+  }
+  if (/^0x[0-9a-f]{40}$/iu.test(q)) return { route: `address/${q.toLowerCase()}` };
+  if (/^\d+$/u.test(q)) return { route: `block/${q}` };
+  throw new Error('Enter a tx hash, address or block number');
+}
+
+async function getTransaction(hash) {
+  const [node, receipt, rawHex] = await Promise.all([
+    rpc('eth_getTransactionByHash', [hash]),
+    rpc('eth_getTransactionReceipt', [hash]),
+    rpc('eth_getRawTransactionByHash', [hash]),
+  ]);
+  if (!node || !rawHex) throw new Error(`Transaction ${hash} not found`);
+  const raw = fromHex(rawHex);
+  const block = node.blockNumber ? await getBlockByNumber(Number(node.blockNumber)) : null;
+  const type = raw[0] < 0x7f ? raw[0] : 0;
+  if (type === 6) decodedCache.set(hash, decodeFrameTx(raw));
+
+  const base = {
+    ...summarize(node, block),
+    blockHash: node.blockHash,
+    effectiveGasPrice: BigInt(receipt?.effectiveGasPrice ?? 0),
+    fee: BigInt(receipt?.gasUsed ?? 0) * BigInt(receipt?.effectiveGasPrice ?? 0),
+    gasUsed: BigInt(receipt?.gasUsed ?? 0),
+    payer: receipt?.payer?.toLowerCase() ?? node.from.toLowerCase(),
+    raw: rawHex,
+    rawSize: raw.length,
+    receiptStatus: receipt ? Number(receipt.status) : null,
+  };
+  if (type !== 6) {
+    return { ...base, gasLimit: BigInt(node.gas), input: node.input, maxFeePerGas: node.maxFeePerGas ? BigInt(node.maxFeePerGas) : null, maxPriorityFeePerGas: node.maxPriorityFeePerGas ? BigInt(node.maxPriorityFeePerGas) : null };
+  }
+  return { ...base, ...(await analyzeFrameTx(raw, node, receipt)) };
+}
+
+async function analyzeFrameTx(raw, node, receipt) {
+  const tx = decodeFrameTx(raw);
+  const sender = tx.sender;
+  const signedHash = sigHash(tx);
+  const frameReceipts = receipt?.frameReceipts ?? [];
+
+  const deployFrame = tx.frames.find((f) => f.mode === 0 && f.target === PQ_FACTORY);
+  const [accountCode, factoryCode] = await Promise.all([
+    // Latest state: the node may not keep historical state; both codes are immutable.
+    rpc('eth_getCode', [sender, 'latest']),
+    rpc('eth_getCode', [PQ_FACTORY, 'latest']),
+  ]);
+  const accountInitCode = extractTrailingData(fromHex(factoryCode));
+
+  const signatures = tx.signatures.map((s) => {
+    const entry = {
+      index: s.index,
+      message: s.message,
+      messageIsSigHash: s.message === '0x',
+      scheme: s.scheme,
+      schemeName: SCHEMES[s.scheme] ?? `UNKNOWN(${s.scheme})`,
+      signer: s.signer,
+      size: s.signature.length,
+    };
+    if (s.scheme !== 0 || s.signature.length !== ML_DSA_44_PUBLIC_KEY_BYTES + ML_DSA_44_SIGNATURE_BYTES) return entry;
+
+    const publicKey = s.signature.subarray(0, ML_DSA_44_PUBLIC_KEY_BYTES);
+    const signature = s.signature.subarray(ML_DSA_44_PUBLIC_KEY_BYTES);
+    const message = s.message === '0x' ? signedHash : fromHex(s.message);
+    const tampered = message.slice();
+    tampered[0] ^= 1;
+    const keyHash = hex(keccak_256(publicKey));
+    const committedKeyHash = accountCode.length >= 66 ? `0x${accountCode.slice(-64)}` : null;
+    const derivedAddress = accountInitCode ? create2(PQ_FACTORY, keyHash, accountInitCode) : null;
+
+    return Object.assign(entry, {
+      accountInitCodeSize: accountInitCode?.length ?? 0,
+      algorithm: 'ML-DSA-44 (FIPS 204)',
+      committedKeyHash,
+      committedKeyHashMatches: committedKeyHash === keyHash,
+      deployFrameKeyHashMatches: deployFrame ? deployFrame.data === keyHash : null,
+      derivedAddress,
+      derivedAddressMatchesSender: derivedAddress === sender,
+      keyHash,
+      publicKey: hex(publicKey),
+      publicKeySize: publicKey.length,
+      signature: hex(signature),
+      signatureSize: signature.length,
+      tamperedVerifies: ml_dsa44.verify(signature, tampered, publicKey),
+      verifies: ml_dsa44.verify(signature, message, publicKey),
+    });
+  });
+
+  const keyHash = signatures.find((s) => s.keyHash)?.keyHash;
+  const frames = tx.frames.map((f) => {
+    const r = frameReceipts[f.index];
+    const target = f.target ?? sender;
+    return {
+      approval: f.mode === 1 ? approvalName(f.flags) : null,
+      atomicBatch: Boolean(f.flags & 0x4),
+      data: f.data,
+      dataSize: (f.data.length - 2) / 2,
+      describe: describeFrame(f, target, sender, keyHash),
+      executionGas: f.executionGas,
+      flags: f.flags,
+      index: f.index,
+      logs: r?.logs ?? [],
+      mode: f.mode,
+      modeName: MODES[f.mode] ?? `MODE(${f.mode})`,
+      receipt: r
+        ? {
+            executionGasUsed: Number(r.executionGasUsed ?? r.gasUsed),
+            gasUsed: Number(r.gasUsed),
+            stateGasUsed: Number(r.stateGasUsed ?? 0),
+            status: Number(r.status),
+          }
+        : null,
+      stateGas: f.stateGas,
+      target,
+      targetIsSender: !f.target,
+      targetLabel: target === sender ? 'sender' : (KNOWN[target] ?? null),
+      value: f.value,
+    };
+  });
+
+  const gasLimit = tx.frames.reduce((n, f) => n + f.executionGas + f.stateGas, 0n);
+  return {
+    accountCodeSize: (accountCode.length - 2) / 2,
+    checks: {
+      hashMatches: txHash(raw) === node.hash.toLowerCase(),
+      nodeAgrees: nodeAgrees(tx, node),
+      reencodeMatchesRaw: hex(reencode(tx)) === hex(raw),
+    },
+    frames,
+    gasLimit,
+    maxFeePerGas: tx.maxFeePerGas,
+    maxPriorityFeePerGas: tx.maxPriorityFeePerGas,
+    nonceKeys: tx.nonceKeys,
+    sigHash: hex(signedHash),
+    signatures,
+  };
+}
+
+// Cross-check our decoding against the node's own JSON view of the transaction.
+function nodeAgrees(tx, node) {
+  const eq = (a, b) => String(a ?? '').toLowerCase() === String(b ?? '').toLowerCase();
+  const n = (v) => BigInt(v ?? 0);
+  return (
+    eq(tx.sender, node.from) &&
+    tx.chainId === n(node.chainId) &&
+    tx.nonceSeq === n(node.nonce) &&
+    tx.maxFeePerGas === n(node.maxFeePerGas) &&
+    tx.frames.length === (node.frames ?? []).length &&
+    tx.frames.every((f, i) => {
+      const o = node.frames[i];
+      return f.mode === Number(o.mode) && f.flags === Number(o.flags) && eq(f.target, o.target) && f.value === n(o.value) && eq(f.data, o.data) && f.executionGas === n(o.executionGas) && f.stateGas === n(o.stateGas);
+    }) &&
+    tx.signatures.length === (node.signatures ?? []).length &&
+    tx.signatures.every((s, i) => eq(hex(s.signature), node.signatures[i].signature) && s.scheme === Number(node.signatures[i].scheme))
+  );
+}
+
+// CREATE2 address: keccak256(0xff ++ deployer ++ salt ++ keccak256(initCode ++ keyHash))[12:].
+// The factory appends keyHash to the account init code and uses it as the salt.
+function create2(factory, keyHash, initCode) {
+  const salt = fromHex(keyHash);
+  const initCodeHash = keccak_256(new Uint8Array([...initCode, ...salt]));
+  const digest = keccak_256(new Uint8Array([0xff, ...fromHex(factory), ...salt, ...initCodeHash]));
+  return hex(digest.subarray(12));
+}
+
+// Return the data section after the first INVALID (0xfe) opcode, skipping PUSH immediates.
+function extractTrailingData(code) {
+  for (let i = 0; i < code.length; i++) {
+    const op = code[i];
+    if (op === 0xfe) return code.length > i + 1 ? code.subarray(i + 1) : null;
+    if (op >= 0x60 && op <= 0x7f) i += op - 0x5f;
+  }
+  return null;
+}
+
+function describeFrame(f, target, sender, keyHash) {
+  if (f.mode === 0 && target === PQ_FACTORY) {
+    return f.data === keyHash ? 'Deploy PQ account via factory (CREATE2 salt = keccak256(publicKey))' : 'Call PQ account factory';
+  }
+  if (f.mode === 1) return `Verify signature in account code → APPROVE(${approvalName(f.flags)})`;
+  if (f.mode === 2) {
+    if (f.data === '0x' && f.value > 0n) return `Transfer ${formatEth(f.value)} ETH`;
+    return target === sender ? 'Self call' : 'Contract call as sender';
+  }
+  return MODES[f.mode] ?? 'Frame';
+}
+
+function approvalName(flags) {
+  return ['none', 'payment', 'execution', 'execution + payment'][flags & 0x3];
+}
+
+function summarize(t, block) {
+  const hash = t.hash.toLowerCase();
+  const decoded = decodedCache.get(hash);
+  const base = {
+    blockNumber: t.blockNumber ? Number(t.blockNumber) : null,
+    hash,
+    nonce: Number(t.nonce),
+    timestamp: block ? Number(block.timestamp) : null,
+  };
+  if (decoded) {
+    const from = decoded.sender;
+    const to = decoded.frames.find((f) => f.mode === 2)?.target ?? null;
+    return {
+      ...base,
+      frameCount: decoded.frames.length,
+      frameModes: decoded.frames.map((f) => MODES[f.mode] ?? '?'),
+      from,
+      fromLabel: KNOWN[from] ?? null,
+      to,
+      toLabel: KNOWN[to] ?? null,
+      type: 6,
+      value: decoded.frames.reduce((sum, f) => sum + f.value, 0n),
+    };
+  }
+  const from = t.from?.toLowerCase();
+  const to = t.to?.toLowerCase() ?? null;
+  return { ...base, frameCount: 0, frameModes: [], from, fromLabel: KNOWN[from] ?? null, to, toLabel: KNOWN[to] ?? null, type: Number(t.type ?? 0), value: BigInt(t.value ?? 0) };
+}
+
+function blockSummary(b) {
+  return {
+    baseFee: BigInt(b.baseFeePerGas ?? 0),
+    frameTxCount: b.transactions.filter((t) => Number(t.type) === 6).length,
+    gasLimit: BigInt(b.gasLimit),
+    gasUsed: BigInt(b.gasUsed),
+    hash: b.hash,
+    miner: b.miner,
+    number: Number(b.number),
+    timestamp: Number(b.timestamp),
+    txCount: b.transactions.length,
+  };
+}
+
+function involves(t, address) {
+  const s = summarize(t, null);
+  if (s.from === address || s.to === address) return true;
+  return (decodedCache.get(s.hash)?.frames ?? []).some((f) => f.target === address);
+}
+
+async function getBlockByNumber(n) {
+  const cached = blockCache.get(n);
+  if (cached) return cached;
+  const block = await rpc('eth_getBlockByNumber', [`0x${n.toString(16)}`, true]);
+  if (!block) throw new Error(`Block ${n} not found`);
+  blockCache.set(n, block);
+  return block;
+}
+
+async function getBlocks(from, to) {
+  const missing = [];
+  for (let n = from; n <= to; n++) if (!blockCache.has(n)) missing.push(n);
+  for (let i = 0; i < missing.length; i += 500) {
+    const results = await rpcBatch(missing.slice(i, i + 500).map((n) => ['eth_getBlockByNumber', [`0x${n.toString(16)}`, true]]));
+    for (const block of results) if (block) blockCache.set(Number(block.number), block);
+  }
+  const blocks = [];
+  for (let n = from; n <= to; n++) if (blockCache.has(n)) blocks.push(blockCache.get(n));
+  await decodeFrameTxs(blocks);
+  return blocks;
+}
+
+// Fetch raw bytes for frame txs and decode them ourselves (type taken from the raw bytes).
+async function decodeFrameTxs(blocks) {
+  const hashes = blocks
+    .flatMap((b) => b.transactions)
+    .filter((t) => Number(t.type) === 6 && !decodedCache.has(t.hash.toLowerCase()))
+    .map((t) => t.hash.toLowerCase());
+  if (!hashes.length) return;
+  const raws = await rpcBatch(hashes.map((h) => ['eth_getRawTransactionByHash', [h]]));
+  hashes.forEach((h, i) => {
+    if (raws[i]) decodedCache.set(h, decodeFrameTx(fromHex(raws[i])));
+  });
+}
+
+async function rpc(method, params) {
+  const [result] = await rpcBatch([[method, params]], true);
+  return result;
+}
+
+async function rpcBatch(calls, throwOnError = false) {
+  const res = await fetch(RPC, {
+    body: JSON.stringify(calls.map(([method, params], id) => ({ id, jsonrpc: '2.0', method, params }))),
+    headers: { 'content-type': 'application/json' },
+    method: 'POST',
+  });
+  const json = await res.json();
+  const byId = new Map(json.map((r) => [r.id, r]));
+  return calls.map(([method], id) => {
+    const r = byId.get(id);
+    if (r?.error && throwOnError) throw new Error(`${method}: ${r.error.message}`);
+    return r?.result ?? null;
+  });
+}
+
+function formatEth(wei) {
+  const s = wei.toString().padStart(19, '0');
+  return `${s.slice(0, -18)}.${s.slice(-18)}`.replace(/\.?0+$/u, '');
+}
