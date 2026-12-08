@@ -1,8 +1,8 @@
 // Frame Scan: a standalone local block explorer with EIP-8141 (type 0x06) support.
 // Decodes frame transactions from the node's raw bytes with its own RLP/EIP-8141
-// codec and verifies ML-DSA-44 signatures independently. Shares no code with the wallet.
+// codec and verifies ML-DSA-44 and leanSPHINCS signatures independently. Shares no code with the wallet.
 //
-// Usage: npm start   → http://127.0.0.1:8780   (env: RPC, PORT, PQ_FACTORY)
+// Usage: npm start   → http://127.0.0.1:8780   (env: RPC, PORT, PQ_FACTORY, PQ_DELEGATOR)
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import { ml_dsa44 } from '@noble/post-quantum/ml-dsa.js';
 import { readFileSync } from 'node:fs';
@@ -11,36 +11,77 @@ import { join } from 'node:path';
 
 import { decodeFrameTx, fromHex, hex, MODES, reencode, SCHEMES, sigHash, txHash } from './lib/frame-tx.mjs';
 
-const ML_DSA_44_PUBLIC_KEY_BYTES = 1312;
-const ML_DSA_44_SIGNATURE_BYTES = 2420;
 const PORT = Number(process.env.PORT ?? 8780);
-const PQ_FACTORY = (process.env.PQ_FACTORY ?? '0x00000000000000000000000000000000008141f0').toLowerCase();
+const PQ_DELEGATOR = (process.env.PQ_DELEGATOR ?? '0x45345e00eCE66551C48fe9E965f4783F3daDC50a').toLowerCase();
+const PQ_FACTORY = (process.env.PQ_FACTORY ?? '0x57Be249256bEC2F121007744fF64D139975f5E0c').toLowerCase();
 const RPC = process.env.RPC ?? 'http://127.0.0.1:8545';
 const SCAN_DEPTH = 20_000;
 
-// EIP-7702 delegation indicator, and the EIP-7851 variant marking a permanently disabled ECDSA authority.
+// EIP-7702 delegation indicator, and the legacy EIP-7851 variant marking a permanently disabled ECDSA authority.
 const DELEGATION_PREFIX = '0xef0100';
 const DELEGATION_PREFIX_ECDSA_DISABLED = '0xef0101';
+const PQ_KEY_SELECTOR = selector('pqKey()');
 const PQ_KEY_HASH_SELECTOR = selector('pqKeyHash()');
 
-// Known contract ABI fragments, matched by selector / topic computed locally.
+// leanSPHINCS verifier compiled to WebAssembly (no imports), from the lean-sphincs-wasm crate.
+const leanSphincs = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(join(import.meta.dirname, 'lib/lean-sphincs.wasm')))).exports;
+
+// On-chain post-quantum algorithm IDs, as registered with pqKey() and in factory account code.
+const PQ_ALGORITHMS = {
+  1: {
+    name: 'ML-DSA-44 (FIPS 204)',
+    precompile: '0x0000000000000000000000000000000000000012',
+    publicKeySize: 1312,
+    signatureSize: 2420,
+    verify: (signature, message, publicKey) => ml_dsa44.verify(signature, message, publicKey),
+    verifier: '@noble/post-quantum',
+  },
+  2: {
+    name: 'leanSPHINCS',
+    precompile: '0x0000000000000000000000000000000000000013',
+    publicKeySize: Number(leanSphincs.public_key_size()),
+    signatureSize: Number(leanSphincs.signature_size()),
+    verify: verifyLeanSphincs,
+    verifier: 'lean-sphincs WASM',
+  },
+};
+
+// Known contract ABI fragments, matched by selector / topic computed locally. Legacy (pre-v0.3.0) entries kept.
 const FUNCTIONS = Object.fromEntries(
-  ['registerPQKey(bytes32)', 'registerPQKeyAndDisableECDSA(bytes32)', 'disableECDSA()', 'validateFrame()'].map((sig) => [selector(sig), sig]),
+  [
+    'registerPQKey(uint8,bytes32)',
+    'registerPQKeyAndDisableECDSA(uint8,bytes32)',
+    'validateFrame()',
+    'pqKey()',
+    'isECDSADisabled()',
+    'registerPQKey(bytes32)',
+    'registerPQKeyAndDisableECDSA(bytes32)',
+    'disableECDSA()',
+    'pqKeyHash()',
+  ].map((sig) => [selector(sig), sig]),
 );
-const EVENTS = Object.fromEntries(['PQKeyRegistered(bytes32)', 'ECDSADisabled()'].map((sig) => [hex(keccak_256(new TextEncoder().encode(sig))), sig]));
+const EVENTS = Object.fromEntries(
+  ['PQKeyRegistered(uint8,bytes32)', 'PQKeyRegistered(bytes32)', 'ECDSADisabled()'].map((sig) => [hex(keccak_256(new TextEncoder().encode(sig))), sig]),
+);
 const ECDSA_DISABLED_TOPIC = Object.keys(EVENTS).find((t) => EVENTS[t] === 'ECDSADisabled()');
 
 const KNOWN = {
   '0x0000000000000000000000000000000000000012': 'ML-DSA-44 precompile',
+  '0x0000000000000000000000000000000000000013': 'leanSPHINCS precompile',
   '0x000000000000000000000000000000000000dead': 'Burn (0xdEaD)',
   '0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266': 'Faucet (dev key 0)',
+  '0x05aa04330df0b7ef683e272388c20c85d5c9b51e': 'PQ Frame Validator',
+  '0x55932d1326b58fd244b940c1179b42397f219242': 'PQ ECDSA Migrator (SETCODEFROM)',
+  '0x78e141fd52ed37ebb239a3f75d1c3b14b05d2724': 'DelegationManager',
   [PQ_FACTORY]: 'PQ Account Factory',
+  [PQ_DELEGATOR]: 'PQ EIP-7702 DeleGator v0.3.0',
   '0xb1f6b2e6b6e28bfce0b670f284b4d3d9056fd2c7': 'PQ EIP-7702 DeleGator v0.2.0',
   '0x03315d269b530facbbfc43db07dd673e2eb2892a': 'PQ EIP-7702 DeleGator v0.1.0',
 };
 
 const blockCache = new Map();
 const decodedCache = new Map();
+let delegatorCode = null;
 
 createServer(async (req, res) => {
   const url = new URL(req.url ?? '/', 'http://x');
@@ -123,6 +164,7 @@ async function getAddress(address) {
     code,
     codeSize: (code.length - 2) / 2,
     delegation: await getDelegation(address, code),
+    factoryAccount: await getFactoryAccount(code),
     isPQAccount: txs.some((t) => t.type === 6 && t.from === address),
     label: KNOWN[address] ?? null,
     nonce: Number(nonce),
@@ -130,13 +172,14 @@ async function getAddress(address) {
   };
 }
 
-// EIP-7702 delegation of an account. The protocol records an EIP-7851 ECDSA disable only as the
-// 0xef0101 code prefix (nothing in receipts), so when it happened comes from the delegate's event.
+// Post-quantum authority of an EOA: an EIP-7702 delegation, the DeleGator's code adopted with EIP-8298
+// SETCODEFROM (ECDSA disabled), or the legacy EIP-7851 0xef0101 prefix. Neither ECDSA disable leaves
+// anything in receipts beyond the code change, so when it happened comes from the ECDSADisabled() event.
 async function getDelegation(address, code) {
-  const parsed = parseDelegation(code);
+  const parsed = await parseDelegation(code);
   if (!parsed) return null;
-  const [keyHash, disabledLogs] = await Promise.all([
-    rpc('eth_call', [{ data: PQ_KEY_HASH_SELECTOR, to: address }, 'latest']).catch(() => null),
+  const [pqKey, disabledLogs] = await Promise.all([
+    readPQKey(address),
     parsed.ecdsaDisabled
       ? rpc('eth_getLogs', [{ address, fromBlock: '0x0', toBlock: 'latest', topics: [ECDSA_DISABLED_TOPIC] }]).catch(() => [])
       : [],
@@ -146,14 +189,80 @@ async function getDelegation(address, code) {
     ...parsed,
     delegateLabel: KNOWN[parsed.delegate] ?? null,
     disabledAt: disabledLog ? { blockNumber: Number(disabledLog.blockNumber), hash: disabledLog.transactionHash.toLowerCase() } : null,
-    pqKeyHash: keyHash?.length === 66 && !/^0x0+$/u.test(keyHash) ? keyHash : null,
+    pqAlgorithm: pqKey?.algorithm ?? null,
+    pqAlgorithmName: pqKey ? algorithmName(pqKey.algorithm) : null,
+    pqKeyHash: pqKey?.keyHash ?? null,
+    pqKeySource: pqKey?.source ?? null,
   };
 }
 
-function parseDelegation(code) {
+async function parseDelegation(code) {
   const c = (code ?? '').toLowerCase();
-  if (c.length !== 48 || (!c.startsWith(DELEGATION_PREFIX) && !c.startsWith(DELEGATION_PREFIX_ECDSA_DISABLED))) return null;
-  return { delegate: `0x${c.slice(8)}`, ecdsaDisabled: c.startsWith(DELEGATION_PREFIX_ECDSA_DISABLED), prefix: c.slice(0, 8) };
+  if (c.length === 48 && (c.startsWith(DELEGATION_PREFIX) || c.startsWith(DELEGATION_PREFIX_ECDSA_DISABLED))) {
+    const ecdsaDisabled = c.startsWith(DELEGATION_PREFIX_ECDSA_DISABLED);
+    return { delegate: `0x${c.slice(8)}`, ecdsaDisabled, kind: ecdsaDisabled ? 'eip7851' : 'eip7702', prefix: c.slice(0, 8) };
+  }
+  if (c.length > 2 && c === (await getDelegatorCode())) {
+    return { delegate: PQ_DELEGATOR, ecdsaDisabled: true, kind: 'setcodefrom', prefix: null };
+  }
+  return null;
+}
+
+async function getDelegatorCode() {
+  if (!delegatorCode) {
+    const code = (await rpc('eth_getCode', [PQ_DELEGATOR, 'latest']).catch(() => null))?.toLowerCase();
+    if (code && code.length > 2) delegatorCode = code;
+  }
+  return delegatorCode;
+}
+
+// pqKey() of DeleGator v0.3.0, falling back to the legacy ML-DSA-only pqKeyHash().
+async function readPQKey(address) {
+  const isZero = (w) => /^0x0*$/u.test(w);
+  const result = await rpc('eth_call', [{ data: PQ_KEY_SELECTOR, to: address }, 'latest']).catch(() => null);
+  if (result?.length === 130) {
+    const keyHash = `0x${result.slice(66)}`;
+    return isZero(keyHash) ? null : { algorithm: Number(BigInt(result.slice(0, 66))), keyHash, source: 'pqKey()' };
+  }
+  const legacy = await rpc('eth_call', [{ data: PQ_KEY_HASH_SELECTOR, to: address }, 'latest']).catch(() => null);
+  return legacy?.length === 66 && !isZero(legacy) ? { algorithm: 1, keyHash: legacy, source: 'pqKeyHash() (legacy)' } : null;
+}
+
+// Factory accounts are the account runtime followed by algorithm (32 bytes) || keccak256(publicKey).
+async function getFactoryAccount(code) {
+  const c = (code ?? '').toLowerCase();
+  if (c.length <= 2 + 128) return null;
+  const initCode = await getAccountInitCode();
+  if (!initCode || !hex(initCode).includes(c.slice(2, -128))) return null;
+  const algorithm = Number(BigInt(`0x${c.slice(-128, -64)}`));
+  return { algorithm, algorithmName: algorithmName(algorithm), keyHash: `0x${c.slice(-64)}` };
+}
+
+async function getAccountInitCode() {
+  return extractTrailingData(fromHex(await rpc('eth_getCode', [PQ_FACTORY, 'latest'])));
+}
+
+function algorithmName(id) {
+  return PQ_ALGORITHMS[id]?.name ?? `UNKNOWN(${id})`;
+}
+
+function algorithmWord(id) {
+  const word = new Uint8Array(32);
+  word[31] = id;
+  return word;
+}
+
+function verifyLeanSphincs(signature, message, publicKey) {
+  if (message.length !== 32) return false;
+  const { alloc, dealloc, memory, verify_signature } = leanSphincs;
+  const sizes = [publicKey.length, 32, signature.length];
+  const ptrs = sizes.map((n) => alloc(n));
+  try {
+    [publicKey, message, signature].forEach((bytes, i) => new Uint8Array(memory.buffer, ptrs[i], bytes.length).set(bytes));
+    return verify_signature(...ptrs) === 1;
+  } finally {
+    ptrs.forEach((p, i) => dealloc(p, sizes[i]));
+  }
 }
 
 function decodeLogs(logs) {
@@ -168,6 +277,7 @@ function decodeInput(data) {
   if (!sig) return null;
   const args = [];
   for (let i = 10; i + 64 <= data.length; i += 64) args.push(`0x${data.slice(i, i + 64)}`);
+  if (sig.includes('(uint8,') && args[0]) args[0] = `${Number(BigInt(args[0]))} (${algorithmName(Number(BigInt(args[0])))})`;
   return { args, signature: sig };
 }
 
@@ -213,7 +323,7 @@ async function getTransaction(hash) {
   const fromCode = await rpc('eth_getCode', [from, 'latest']);
   const ecdsa = {
     // Current state only: the node does not keep historical state.
-    senderNow: parseDelegation(fromCode),
+    senderNow: await parseDelegation(fromCode),
     disabledInTx: logs.some((l) => l.event === 'ECDSADisabled()'),
   };
   if (type !== 6) {
@@ -250,8 +360,13 @@ async function analyzeFrameTx(raw, node, receipt) {
     rpc('eth_getCode', [PQ_FACTORY, 'latest']),
   ]);
   const accountInitCode = extractTrailingData(fromHex(factoryCode));
-  // EIP-7702 EOAs commit their key in the delegate's storage (pqKeyHash()), not in their code.
+  // EIP-7702 / SETCODEFROM EOAs commit their key in DeleGator storage (pqKey()), not in their code.
   const delegation = await getDelegation(sender, accountCode);
+  // Factory accounts end with algorithm || keyHash; legacy (ML-DSA-only) factory accounts end with keyHash.
+  const factoryAccount = delegation ? null : await getFactoryAccount(accountCode);
+  const committed = delegation
+    ? { algorithm: delegation.pqAlgorithm, keyHash: delegation.pqKeyHash }
+    : factoryAccount ?? (accountCode.length >= 66 ? { algorithm: 1, keyHash: `0x${accountCode.slice(-64)}` } : null);
 
   const signatures = tx.signatures.map((s) => {
     const entry = {
@@ -263,39 +378,51 @@ async function analyzeFrameTx(raw, node, receipt) {
       signer: s.signer,
       size: s.signature.length,
     };
-    if (s.scheme !== 0 || s.signature.length !== ML_DSA_44_PUBLIC_KEY_BYTES + ML_DSA_44_SIGNATURE_BYTES) return entry;
+    // The entry holds publicKey || signature; the algorithm is identified by the total length.
+    const algorithmId = Number(
+      Object.keys(PQ_ALGORITHMS).find((id) => PQ_ALGORITHMS[id].publicKeySize + PQ_ALGORITHMS[id].signatureSize === s.signature.length),
+    );
+    const algo = PQ_ALGORITHMS[algorithmId];
+    if (s.scheme !== 0 || !algo) return entry;
 
-    const publicKey = s.signature.subarray(0, ML_DSA_44_PUBLIC_KEY_BYTES);
-    const signature = s.signature.subarray(ML_DSA_44_PUBLIC_KEY_BYTES);
+    const publicKey = s.signature.subarray(0, algo.publicKeySize);
+    const signature = s.signature.subarray(algo.publicKeySize);
     const message = s.message === '0x' ? signedHash : fromHex(s.message);
     const tampered = message.slice();
     tampered[0] ^= 1;
     const keyHash = hex(keccak_256(publicKey));
-    const committedKeyHash = delegation
-      ? delegation.pqKeyHash
-      : accountCode.length >= 66 ? `0x${accountCode.slice(-64)}` : null;
-    const derivedAddress = !delegation && accountInitCode ? create2(PQ_FACTORY, keyHash, accountInitCode) : null;
+    const keyData = hex(new Uint8Array([...algorithmWord(algorithmId), ...fromHex(keyHash)]));
+    const committedKeyHash = committed?.keyHash ?? null;
+    const committedAlgorithm = committed?.algorithm ?? null;
+    const derivedAddress = !delegation && accountInitCode ? create2(PQ_FACTORY, algorithmId, keyHash, accountInitCode) : null;
 
     return Object.assign(entry, {
       accountInitCodeSize: accountInitCode?.length ?? 0,
-      delegation,
-      algorithm: 'ML-DSA-44 (FIPS 204)',
+      algorithm: algo.name,
+      algorithmId,
+      committedAlgorithm,
+      committedAlgorithmMatches: committedAlgorithm === algorithmId,
+      committedAlgorithmName: committedAlgorithm == null ? null : algorithmName(committedAlgorithm),
       committedKeyHash,
       committedKeyHashMatches: committedKeyHash === keyHash,
-      deployFrameKeyHashMatches: deployFrame ? deployFrame.data === keyHash : null,
+      delegation,
+      deployFrameKeyHashMatches: deployFrame ? deployFrame.data === keyData : null,
       derivedAddress,
       derivedAddressMatchesSender: derivedAddress === sender,
+      keyData,
       keyHash,
+      precompile: algo.precompile,
       publicKey: hex(publicKey),
       publicKeySize: publicKey.length,
       signature: hex(signature),
       signatureSize: signature.length,
-      tamperedVerifies: ml_dsa44.verify(signature, tampered, publicKey),
-      verifies: ml_dsa44.verify(signature, message, publicKey),
+      tamperedVerifies: algo.verify(signature, tampered, publicKey),
+      verifier: algo.verifier,
+      verifies: algo.verify(signature, message, publicKey),
     });
   });
 
-  const keyHash = signatures.find((s) => s.keyHash)?.keyHash;
+  const keyData = signatures.find((s) => s.keyData)?.keyData;
   const frames = tx.frames.map((f) => {
     const r = frameReceipts[f.index];
     const target = f.target ?? sender;
@@ -304,7 +431,7 @@ async function analyzeFrameTx(raw, node, receipt) {
       atomicBatch: Boolean(f.flags & 0x4),
       data: f.data,
       dataSize: (f.data.length - 2) / 2,
-      describe: describeFrame(f, target, sender, keyHash),
+      describe: describeFrame(f, target, sender, keyData),
       executionGas: f.executionGas,
       flags: f.flags,
       index: f.index,
@@ -365,12 +492,12 @@ function nodeAgrees(tx, node) {
   );
 }
 
-// CREATE2 address: keccak256(0xff ++ deployer ++ salt ++ keccak256(initCode ++ keyHash))[12:].
-// The factory appends keyHash to the account init code and uses it as the salt.
-function create2(factory, keyHash, initCode) {
-  const salt = fromHex(keyHash);
-  const initCodeHash = keccak_256(new Uint8Array([...initCode, ...salt]));
-  const digest = keccak_256(new Uint8Array([0xff, ...fromHex(factory), ...salt, ...initCodeHash]));
+// CREATE2 address: keccak256(0xff ++ deployer ++ salt ++ keccak256(initCode ++ key))[12:], where
+// key = algorithm (32 bytes) ++ keccak256(publicKey) is the factory calldata and salt = keccak256(key).
+function create2(factory, algorithmId, keyHash, initCode) {
+  const key = new Uint8Array([...algorithmWord(algorithmId), ...fromHex(keyHash)]);
+  const initCodeHash = keccak_256(new Uint8Array([...initCode, ...key]));
+  const digest = keccak_256(new Uint8Array([0xff, ...fromHex(factory), ...keccak_256(key), ...initCodeHash]));
   return hex(digest.subarray(12));
 }
 
@@ -384,9 +511,11 @@ function extractTrailingData(code) {
   return null;
 }
 
-function describeFrame(f, target, sender, keyHash) {
+function describeFrame(f, target, sender, keyData) {
   if (f.mode === 0 && target === PQ_FACTORY) {
-    return f.data === keyHash ? 'Deploy PQ account via factory (CREATE2 salt = keccak256(publicKey))' : 'Call PQ account factory';
+    return f.data === keyData
+      ? 'Deploy PQ account via factory (CREATE2 salt = keccak256(algorithm ‖ keccak256(publicKey)))'
+      : 'Call PQ account factory';
   }
   if (f.mode === 1) return `Verify signature in account code → APPROVE(${approvalName(f.flags)})`;
   if (f.mode === 2) {
