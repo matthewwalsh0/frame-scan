@@ -298,6 +298,7 @@ document.getElementById('search').addEventListener('submit', async (e) => {
   try { location.hash = `#/${(await api(`search/${encodeURIComponent(document.getElementById('q').value)}`)).route}`; }
   catch (err) { $app.innerHTML = `<div class="card err">${esc(err.message)}</div>`; }
 });
+if (location.pathname !== '/') history.replaceState(null, '', `/#${location.pathname}`);
 window.addEventListener('hashchange', route);
 api('home').then((d) => { document.getElementById('net').textContent = `chain ${d.chainId} · ${d.rpc}`; }).catch(() => {});
 route();
