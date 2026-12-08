@@ -12,7 +12,9 @@ import { join } from 'node:path';
 import { decodeFrameTx, fromHex, hex, MODES, reencode, SCHEMES, sigHash, txHash } from './lib/frame-tx.mjs';
 
 const PORT = Number(process.env.PORT ?? 8780);
-const PQ_DELEGATOR = (process.env.PQ_DELEGATOR ?? '0x45345e00eCE66551C48fe9E965f4783F3daDC50a').toLowerCase();
+const PQ_DELEGATOR = (process.env.PQ_DELEGATOR ?? '0xCC3FB3758e089da2cE58080A427981bd4fF8d2c7').toLowerCase();
+// Earlier DeleGators, whose code accounts that disabled ECDSA may have adopted.
+const LEGACY_PQ_DELEGATORS = ['0x45345e00ece66551c48fe9e965f4783f3dadc50a'];
 const PQ_FACTORY = (process.env.PQ_FACTORY ?? '0x57Be249256bEC2F121007744fF64D139975f5E0c').toLowerCase();
 const RPC = process.env.RPC ?? 'http://127.0.0.1:8545';
 const SCAN_DEPTH = 20_000;
@@ -46,9 +48,12 @@ const PQ_ALGORITHMS = {
   },
 };
 
-// Known contract ABI fragments, matched by selector / topic computed locally. Legacy (pre-v0.3.0) entries kept.
+// Known contract ABI fragments, matched by selector / topic computed locally. Legacy (pre-v0.4.0) entries kept.
 const FUNCTIONS = Object.fromEntries(
   [
+    'registerPQKey(uint8,bytes,bytes)',
+    'registerPQKeyAndDisableECDSA(uint8,bytes,bytes)',
+    'getPQKeyRegistrationHash(uint8,bytes32)',
     'registerPQKey(uint8,bytes32)',
     'registerPQKeyAndDisableECDSA(uint8,bytes32)',
     'validateFrame()',
@@ -71,17 +76,19 @@ const KNOWN = {
   '0x000000000000000000000000000000000000dead': 'Burn (0xdEaD)',
   '0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266': 'Faucet (dev key 0)',
   '0x05aa04330df0b7ef683e272388c20c85d5c9b51e': 'PQ Frame Validator',
-  '0x55932d1326b58fd244b940c1179b42397f219242': 'PQ ECDSA Migrator (SETCODEFROM)',
+  '0x0960545324b1b5c1d89581adfd405a5c7b573e8f': 'PQ ECDSA Migrator (SETCODEFROM)',
+  '0x55932d1326b58fd244b940c1179b42397f219242': 'PQ ECDSA Migrator v0.3.0 (SETCODEFROM)',
   '0x78e141fd52ed37ebb239a3f75d1c3b14b05d2724': 'DelegationManager',
   [PQ_FACTORY]: 'PQ Account Factory',
-  [PQ_DELEGATOR]: 'PQ EIP-7702 DeleGator v0.3.0',
+  [PQ_DELEGATOR]: 'PQ EIP-7702 DeleGator v0.4.0',
+  '0x45345e00ece66551c48fe9e965f4783f3dadc50a': 'PQ EIP-7702 DeleGator v0.3.0',
   '0xb1f6b2e6b6e28bfce0b670f284b4d3d9056fd2c7': 'PQ EIP-7702 DeleGator v0.2.0',
   '0x03315d269b530facbbfc43db07dd673e2eb2892a': 'PQ EIP-7702 DeleGator v0.1.0',
 };
 
 const blockCache = new Map();
 const decodedCache = new Map();
-let delegatorCode = null;
+const delegatorCodes = new Map();
 
 createServer(async (req, res) => {
   const url = new URL(req.url ?? '/', 'http://x');
@@ -202,18 +209,22 @@ async function parseDelegation(code) {
     const ecdsaDisabled = c.startsWith(DELEGATION_PREFIX_ECDSA_DISABLED);
     return { delegate: `0x${c.slice(8)}`, ecdsaDisabled, kind: ecdsaDisabled ? 'eip7851' : 'eip7702', prefix: c.slice(0, 8) };
   }
-  if (c.length > 2 && c === (await getDelegatorCode())) {
-    return { delegate: PQ_DELEGATOR, ecdsaDisabled: true, kind: 'setcodefrom', prefix: null };
+  if (c.length > 2) {
+    for (const delegate of [PQ_DELEGATOR, ...LEGACY_PQ_DELEGATORS]) {
+      if (c === (await getDelegatorCode(delegate))) {
+        return { delegate, ecdsaDisabled: true, kind: 'setcodefrom', prefix: null };
+      }
+    }
   }
   return null;
 }
 
-async function getDelegatorCode() {
-  if (!delegatorCode) {
-    const code = (await rpc('eth_getCode', [PQ_DELEGATOR, 'latest']).catch(() => null))?.toLowerCase();
-    if (code && code.length > 2) delegatorCode = code;
+async function getDelegatorCode(address) {
+  if (!delegatorCodes.has(address)) {
+    const code = (await rpc('eth_getCode', [address, 'latest']).catch(() => null))?.toLowerCase();
+    if (code && code.length > 2) delegatorCodes.set(address, code);
   }
-  return delegatorCode;
+  return delegatorCodes.get(address);
 }
 
 // pqKey() of DeleGator v0.3.0, falling back to the legacy ML-DSA-only pqKeyHash().
@@ -275,10 +286,30 @@ function decodeLogs(logs) {
 function decodeInput(data) {
   const sig = FUNCTIONS[(data ?? '').slice(0, 10).toLowerCase()];
   if (!sig) return null;
+  if (sig.endsWith('(uint8,bytes,bytes)')) return { args: decodeRegisterArgs(data), signature: sig };
   const args = [];
   for (let i = 10; i + 64 <= data.length; i += 64) args.push(`0x${data.slice(i, i + 64)}`);
   if (sig.includes('(uint8,') && args[0]) args[0] = `${Number(BigInt(args[0]))} (${algorithmName(Number(BigInt(args[0])))})`;
   return { args, signature: sig };
+}
+
+// (uint8 algorithm, bytes publicKey, bytes signature), summarising the dynamic bytes.
+function decodeRegisterArgs(data) {
+  const body = data.slice(10);
+  const word = (i) => BigInt(`0x${body.slice(i * 64, i * 64 + 64) || '0'}`);
+  const bytesAt = (offset) => {
+    const start = Number(offset) * 2;
+    const length = Number(BigInt(`0x${body.slice(start, start + 64) || '0'}`));
+    return `0x${body.slice(start + 64, start + 64 + length * 2)}`;
+  };
+  const algorithm = Number(word(0));
+  const publicKey = bytesAt(word(1));
+  const signature = bytesAt(word(2));
+  return [
+    `${algorithm} (${algorithmName(algorithm)})`,
+    `publicKey ${(publicKey.length - 2) / 2} bytes, keccak ${hex(keccak_256(fromHex(publicKey)))}`,
+    `signature ${(signature.length - 2) / 2} bytes (proof of possession)`,
+  ];
 }
 
 function selector(sig) {
