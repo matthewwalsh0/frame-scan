@@ -250,6 +250,7 @@ async function getKeystoreAccount(account) {
     const actor = actors.get(actorId) ?? { actorId, authorizedIn: null, revokedIn: null };
     if (l.topics[0] === ACTOR_AUTHORIZED_TOPIC) {
       actor.authorizedIn = at;
+      actor.lastAuthenticator = `0x${l.data.slice(2 + 128, 2 + 168)}`;
       actor.revokedIn = null;
     } else {
       actor.revokedIn = at;
@@ -260,7 +261,15 @@ async function getKeystoreAccount(account) {
     rpc('eth_call', [{ data: `${IS_LOCKED_SELECTOR}${accountTopic.slice(2)}`, to: KEYSTORE }, 'latest']).catch(() => null),
     ...[...actors.keys()].map((id) => readActorConfig(account, id)),
   ]);
-  const list = [...actors.values()].map((a, i) => ({ ...a, ...describeActor(account, a.actorId, configs[i]) }));
+  const list = [...actors.values()].map((a, i) => {
+    const d = describeActor(account, a.actorId, configs[i]);
+    // Revoked actors have no config left; name them after the authenticator they were authorized with.
+    if (!d.live && !d.isSelf && a.lastAuthenticator) {
+      const k = keyInfo(account, a.actorId, a.lastAuthenticator);
+      Object.assign(d, { algorithmId: k.algorithmId, algorithmName: k.algorithmName, label: k.algorithmName ? `${k.algorithmName} key` : d.label });
+    }
+    return { ...a, ...d };
+  });
   const ecdsa = list.find((a) => a.actorId === selfId);
   // Contracts (and accounts the Keystore never touched) are left out.
   if (!logs.length && !ecdsa.live) return null;
@@ -426,12 +435,14 @@ function verifyLeanSphincs(signature, message, publicKey) {
 function decodeLogs(logs) {
   return (logs ?? []).map((l) => {
     const event = EVENTS[l.topics?.[0]?.toLowerCase()] ?? null;
-    return { address: l.address.toLowerCase(), args: decodeLogArgs(event, l), data: l.data, event, topics: l.topics };
+    return { address: l.address.toLowerCase(), data: l.data, decoded: decodeLogData(event, l), event, topics: l.topics };
   });
 }
 
-function decodeLogArgs(event, l) {
-  const account = l.topics[1] ? `0x${l.topics[1].slice(-40)}` : null;
+// Structured Keystore event fields, for the UI to render as cards.
+function decodeLogData(event, l) {
+  if (l.address.toLowerCase() !== KEYSTORE || !l.topics[1]) return null;
+  const account = `0x${l.topics[1].slice(-40)}`.toLowerCase();
   if (event === 'ActorAuthorized(address,bytes32,bytes)') {
     const w = l.data.slice(2);
     const length = Number(BigInt(`0x${w.slice(64, 128)}`));
@@ -439,19 +450,28 @@ function decodeLogArgs(event, l) {
     const authenticator = `0x${actorData.slice(0, 40)}`;
     const expiry = Number(BigInt(`0x${actorData.slice(40, 52)}`));
     const scope = Number(BigInt(`0x${actorData.slice(52, 56)}`));
-    return [`account ${account}`, actorText(account, l.topics[2]), `authenticator ${authenticatorText(authenticator)}`, `scope ${scopeName(scope)}`, ...(expiry ? [`expiry ${expiry}`] : [])];
+    return { account, kind: 'authorize', ...keyInfo(account, l.topics[2], authenticator, scope), expiry };
   }
-  if (event === 'ActorRevoked(address,bytes32)') return [`account ${account}`, actorText(account, l.topics[2])];
-  if (event === 'AccountCreated(address,bytes32,bytes32)') return [`account ${account}`, `userSalt 0x${l.data.slice(2, 66)}`, `codeHash 0x${l.data.slice(66, 130)}`];
+  if (event === 'ActorRevoked(address,bytes32)') return { account, kind: 'revoke', ...keyInfo(account, l.topics[2]) };
+  if (event === 'AccountCreated(address,bytes32,bytes32)') return { account, codeHash: `0x${l.data.slice(66, 130)}`, kind: 'created', userSalt: `0x${l.data.slice(2, 66)}` };
   return null;
 }
 
-function actorText(account, actorId) {
-  return account && actorId?.toLowerCase() === `0x${account.slice(2).padStart(64, '0')}` ? `actor ${actorId} (ECDSA, the account's own key)` : `actor ${actorId}`;
-}
-
-function authenticatorText(authenticator) {
-  return KNOWN[authenticator] ? `${authenticator} (${KNOWN[authenticator]})` : authenticator;
+// Display info of an actor (key) of an account: algorithm, authenticator and scope.
+function keyInfo(account, actorId, authenticator = null, scope = null) {
+  const isSelf = actorId?.toLowerCase() === `0x${account.slice(2).padStart(64, '0')}`;
+  const auth = authenticator?.toLowerCase() ?? (isSelf ? K1_AUTHENTICATOR : null);
+  const algorithmId = authenticatorAlgorithm(auth);
+  return {
+    actorId: actorId.toLowerCase(),
+    algorithmId,
+    algorithmName: algorithmId ? algorithmName(algorithmId) : auth === K1_AUTHENTICATOR ? 'ECDSA' : null,
+    authenticator: auth,
+    authenticatorLabel: KNOWN[auth] ?? null,
+    isSelf,
+    scope,
+    scopeName: scope === null ? null : scopeName(scope),
+  };
 }
 
 // Minimal ABI reader over the calldata body (hex without selector); offsets are in bytes.
@@ -477,13 +497,9 @@ function decodeAccountChanges(data) {
     const changeType = r.uint(e);
     const payload = r.bytes(e + r.uint(e + 32));
     const p = abiReader(payload.slice(2));
-    if (changeType === 0) {
-      const authenticator = p.address(32);
-      const scope = p.uint(96);
-      return { actorId: p.word(0), authenticator, changeType: CHANGE_TYPES[0], expiry: p.uint(64), scope, text: `AuthorizeActor ${short(p.word(0))} → ${KNOWN[authenticator] ?? authenticator}, scope ${scopeName(scope)}` };
-    }
-    if (changeType === 1) return { actorId: p.word(0), changeType: CHANGE_TYPES[1], text: `RevokeActor ${actorText(account, p.word(0)).replace(/^actor /u, '')}` };
-    return { changeType: CHANGE_TYPES[changeType] ?? `ChangeType(${changeType})`, text: CHANGE_TYPES[changeType] ?? `ChangeType(${changeType})` };
+    if (changeType === 0) return { changeType: CHANGE_TYPES[0], ...keyInfo(account, p.word(0), p.address(32), p.uint(96)), expiry: p.uint(64) };
+    if (changeType === 1) return { changeType: CHANGE_TYPES[1], ...keyInfo(account, p.word(0)) };
+    return { changeType: CHANGE_TYPES[changeType] ?? `ChangeType(${changeType})` };
   });
   const signature = r.bytes(t + r.uint(t + 96));
   const signer = `0x${signature.slice(2, 42)}`;
@@ -494,7 +510,8 @@ function decodeAccountChanges(data) {
     sequence: BigInt(r.word(t + 32)),
     signatureSize: (signature.length - 2) / 2 - 20,
     signer,
-    signerName: signer === K1_AUTHENTICATOR ? 'secp256k1 (ECDSA)' : (authenticatorAlgorithm(signer) ? algorithmName(authenticatorAlgorithm(signer)) : KNOWN[signer] ?? signer),
+    signerLabel: KNOWN[signer] ?? null,
+    signerName: signer === K1_AUTHENTICATOR ? 'ECDSA' : (authenticatorAlgorithm(signer) ? algorithmName(authenticatorAlgorithm(signer)) : KNOWN[signer] ?? signer),
   };
 }
 
@@ -508,7 +525,9 @@ function decodeCreateAccount(data) {
   });
   const bytecode = r.bytes(r.uint(32));
   const proxy = parseProxy(bytecode);
-  return { actors, bytecode, proxy, userSalt: r.word(0) };
+  const userSalt = r.word(0);
+  const account = keystoreAddress(userSalt, bytecode, actors);
+  return { account, actors: actors.map((x) => ({ ...x, ...keyInfo(account, x.actorId, x.authenticator, x.scope) })), bytecode, proxy, userSalt };
 }
 
 function decodeInput(data) {
@@ -516,24 +535,10 @@ function decodeInput(data) {
   if (!sig) return null;
   try {
     if (sig.startsWith('applySignedAccountChanges(')) {
-      const b = decodeAccountChanges(data);
-      return {
-        args: [`account ${b.account}`, `${b.channel} channel, sequence ${b.sequence}`, ...b.changes.map((c) => c.text), `signed by ${b.signerName} (${b.signatureSize} B)`],
-        keystoreChanges: b,
-        signature: sig,
-      };
+      return { args: [], keystoreChanges: decodeAccountChanges(data), signature: sig };
     }
     if (sig.startsWith('createAccount(')) {
-      const c = decodeCreateAccount(data);
-      return {
-        args: [
-          `userSalt ${c.userSalt}`,
-          c.proxy ? `code ERC-1167 proxy → ${c.proxy.implementationLabel ?? c.proxy.implementation}` : `code ${(c.bytecode.length - 2) / 2} B`,
-          ...c.actors.map((x) => `actor ${short(x.actorId)} → ${KNOWN[x.authenticator] ?? x.authenticator}, scope ${scopeName(x.scope)}`),
-        ],
-        createAccount: c,
-        signature: sig,
-      };
+      return { args: [], createAccount: decodeCreateAccount(data), signature: sig };
     }
   } catch {
     return { args: ['(could not decode)'], signature: sig };
@@ -570,10 +575,6 @@ function selector(sig) {
 
 function topic(sig) {
   return hex(keccak_256(new TextEncoder().encode(sig)));
-}
-
-function short(h) {
-  return h.length > 20 ? `${h.slice(0, 10)}…${h.slice(-6)}` : h;
 }
 
 async function search(q) {
@@ -644,21 +645,13 @@ async function getTransaction(hash) {
 
 // Keystore effects of a transaction, from its events: accounts created, actors authorized and revoked.
 function summarizeKeystoreLogs(logs) {
-  const out = { authorized: [], created: [], revoked: [] };
-  for (const l of logs) {
-    if (l.address !== KEYSTORE) continue;
-    const account = `0x${l.topics[1]?.slice(-40)}`;
-    if (l.event === 'AccountCreated(address,bytes32,bytes32)') out.created.push({ account });
-    if (l.event === 'ActorAuthorized(address,bytes32,bytes)') {
-      const authenticator = `0x${l.data.slice(2 + 128, 2 + 168)}`;
-      const algorithmId = authenticatorAlgorithm(authenticator);
-      out.authorized.push({ account, actorId: l.topics[2], algorithmName: algorithmId ? algorithmName(algorithmId) : (KNOWN[authenticator] ?? authenticator), authenticator });
-    }
-    if (l.event === 'ActorRevoked(address,bytes32)') {
-      out.revoked.push({ account, actorId: l.topics[2], isSelf: l.topics[2].toLowerCase() === `0x${account.slice(2).padStart(64, '0')}` });
-    }
-  }
-  return out.authorized.length || out.created.length || out.revoked.length ? out : null;
+  const decoded = logs.map((l) => l.decoded).filter(Boolean);
+  if (!decoded.length) return null;
+  return {
+    authorized: decoded.filter((d) => d.kind === 'authorize'),
+    created: decoded.filter((d) => d.kind === 'created'),
+    revoked: decoded.filter((d) => d.kind === 'revoke'),
+  };
 }
 
 async function analyzeFrameTx(raw, node, receipt) {

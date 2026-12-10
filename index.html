@@ -81,6 +81,33 @@
   .hero-ok { display: inline-flex; align-items: center; gap: 8px; }
   .err { color: var(--bad); padding: 20px; }
   .empty { color: var(--muted); padding: 18px; text-align: center; }
+  .keychip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px 3px 4px; border-radius: 999px; font-weight: 600; font-size: 12.5px; border: 1px solid; white-space: nowrap; }
+  .keychip i { font-style: normal; width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; font-size: 11px; }
+  .keychip.pq { color: #c4b5fd; border-color: #4c3a99; background: #1c1640; } .keychip.pq i { background: #4c3a99; }
+  .keychip.ecdsa { color: #fbbf24; border-color: #78350f; background: #2a1a06; } .keychip.ecdsa i { background: #78350f; }
+  .keychip.other { color: var(--muted); border-color: var(--line); background: var(--panel2); } .keychip.other i { background: var(--line); }
+  .scope { font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; padding: 2px 8px; border-radius: 6px; background: #0e2a33; color: var(--accent2); border: 1px solid #155e75; }
+  .chg { display: flex; gap: 12px; align-items: flex-start; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel); border-left: 4px solid var(--c); }
+  .chg + .chg { margin-top: 8px; }
+  .chg.add { --c: var(--ok); } .chg.rm { --c: var(--bad); } .chg.new { --c: var(--accent2); } .chg.neutral { --c: var(--line); }
+  .chg .sign { width: 26px; height: 26px; border-radius: 8px; display: grid; place-items: center; font-weight: 800; flex: none; color: var(--c); background: color-mix(in srgb, var(--c) 14%, transparent); border: 1px solid color-mix(in srgb, var(--c) 40%, transparent); }
+  .chg .line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .chg .meta { color: var(--muted); font-size: 12.5px; margin-top: 6px; display: flex; gap: 6px 16px; flex-wrap: wrap; }
+  .chg .meta b { color: var(--text); font-weight: 500; }
+  .ks-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+  .ks-head .title { font-weight: 700; font-size: 15px; }
+  .ks-meta { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; margin-bottom: 14px; }
+  .ks-meta > div { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+  .ks-meta .k { color: var(--muted); font-size: 11.5px; text-transform: uppercase; letter-spacing: .05em; margin-bottom: 4px; }
+  .evs { display: grid; gap: 8px; }
+  .keys { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 14px; }
+  .key { position: relative; overflow: hidden; }
+  .key::before { content: ''; position: absolute; inset: 0 0 auto 0; height: 3px; background: var(--c); }
+  .key.live { --c: var(--ok); } .key.dead { --c: var(--bad); opacity: .75; }
+  .key .top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+  .key .row { display: flex; justify-content: space-between; gap: 10px; padding: 7px 0; border-top: 1px solid var(--line); font-size: 13px; }
+  .key .row > span:first-child { color: var(--muted); flex: none; }
+  .key .row > span:last-child { text-align: right; }
   @media (max-width: 800px) { .stats { grid-template-columns: repeat(2, 1fr); } .kv { grid-template-columns: 1fr; } header { flex-wrap: wrap; } }
 </style>
 </head>
@@ -110,9 +137,67 @@ const ecdsaPill = '<span class="pill bad" title="The account holds regular code 
 const SETCODEFROM_TEXT = 'ECDSA disabled — adopted DeleGator code via SETCODEFROM (EIP-8298)';
 const disableText = (g) => g?.kind === 'setcodefrom' ? SETCODEFROM_TEXT : 'ECDSA disabled — EIP-7851 0xef0101 delegation indicator (legacy)';
 const callText = (d) => d ? `<span class="pill tx">${esc(d.signature.replace(/\(.+\)$/, '(…)'))}</span>${d.args.length ? `<div class="mono muted" style="margin:4px 0 0 12px">${d.args.map(esc).join('<br/>')}</div>` : ''}` : '';
-const logsHtml = (logs) => logs.map((l) => `<div style="margin-bottom:4px">${l.event ? `<span class="pill ${l.event === 'ECDSADisabled()' || l.event.startsWith('ActorRevoked') ? 'bad' : 'ok'}">${esc(l.event.replace(/\(.+\)$/, ''))}</span>` : `<span class="muted">${short(l.topics[0] ?? 'anonymous')}</span>`} <span class="muted">from</span> ${addr(l.address, l.address === KEYSTORE ? 'Keystore' : null)}${l.args ? `<div class="mono muted" style="margin-left:12px">${l.args.map(esc).join('<br/>')}</div>` : l.topics.length > 1 ? ` <span class="mono muted">${l.topics.slice(1).map(esc).join(', ')}</span>` : ''}</div>`).join('');
 const KEYSTORE = '0x813012bd8d971928475235bbac6f0488c4a100ac';
 const keyPill = '<span class="pill t6">🔑 Keystore</span>';
+
+// Keystore building blocks: key chips, scope badges, change rows and cards.
+const algoShort = (n) => (n ?? '').replace(/ \(.*\)$/, '');
+const keyChip = (k) => {
+  const ecdsa = k.isSelf || k.algorithmName === 'ECDSA' || /ECDSA/.test(k.algorithmName ?? '');
+  const name = ecdsa ? (k.isSelf ? 'ECDSA · account key' : 'ECDSA') : k.algorithmName ? algoShort(k.algorithmName) : 'Unknown key';
+  return `<span class="keychip ${ecdsa ? 'ecdsa' : k.algorithmName ? 'pq' : 'other'}" title="${esc(k.actorId ?? '')}"><i>${ecdsa ? '🔑' : '🛡'}</i>${esc(name)}</span>`;
+};
+const scopeBadge = (k) => k.scope == null ? '' : `<span class="scope" title="scope 0x${k.scope.toString(16)}">${k.scope === 0 ? 'Admin' : esc(k.scopeName.replace(/^0x[0-9a-f]+ /, '').toLowerCase().replaceAll('_', ' '))}</span>`;
+const actorIdText = (id) => `<span class="mono" title="${esc(id)}">${short(id, 6)}</span>`;
+function changeRow(c, { account, verb } = {}) {
+  const add = c.kind === 'authorize' || c.changeType === 'AuthorizeActor' || verb === 'initial';
+  const rm = c.kind === 'revoke' || c.changeType === 'RevokeActor';
+  if (!add && !rm) return `<div class="chg neutral"><span class="sign">•</span><div class="line"><b>${esc(c.changeType)}</b></div></div>`;
+  const title = verb === 'initial' ? 'Initial key' : add ? 'Authorize' : 'Revoke';
+  const meta = [
+    account ? `<span>Account <b>${addr(account)}</b></span>` : '',
+    c.authenticator && !c.isSelf ? `<span>Authenticator <b>${addr(c.authenticator, c.authenticatorLabel)}</b></span>` : '',
+    `<span>Actor ID <b>${actorIdText(c.actorId)}</b></span>`,
+    c.expiry ? `<span>Expires <b>${new Date(c.expiry * 1000).toLocaleString()}</b></span>` : '',
+  ].join('');
+  const note = rm && c.isSelf ? ' <span class="muted">the account’s own ECDSA key can no longer act in the Keystore</span>' : '';
+  return `<div class="chg ${add ? 'add' : 'rm'}"><span class="sign">${add ? '+' : '−'}</span><div><div class="line"><b>${title}</b> ${keyChip(c)} ${add ? scopeBadge(c) : ''}${note}</div><div class="meta">${meta}</div></div></div>`;
+}
+function batchCard(b) {
+  return `<div class="card">
+    <div class="ks-head">${keyPill}<span class="title">applySignedAccountChanges</span><span class="pill tx">${esc(b.channel)} channel</span><span class="pill tx">sequence ${b.sequence}</span></div>
+    <div class="ks-meta">
+      <div><div class="k">Account</div>${addr(b.account)}</div>
+      <div><div class="k">Signed by</div>${keyChip({ algorithmName: b.signerName, isSelf: b.signerName === 'ECDSA' })} <span class="muted">${num(b.signatureSize)} B</span></div>
+      <div><div class="k">Keystore</div>${addr(KEYSTORE, 'EIP-8130 Keystore')}</div>
+    </div>
+    ${b.changes.map((c) => changeRow(c)).join('')}
+  </div>`;
+}
+function createCard(c) {
+  return `<div class="card" style="margin-top:6px">
+    <div class="ks-head">${keyPill}<span class="title">createAccount</span></div>
+    <div class="ks-meta">
+      <div><div class="k">New account</div>${addr(c.account)}</div>
+      <div><div class="k">Code</div>${c.proxy ? `ERC-1167 proxy → ${addr(c.proxy.implementation, c.proxy.implementationLabel)}` : `${num((c.bytecode.length - 2) / 2)} B`}</div>
+      <div><div class="k">User salt</div>${actorIdText(c.userSalt)}</div>
+    </div>
+    ${c.actors.map((a) => changeRow(a, { verb: 'initial' })).join('')}
+  </div>`;
+}
+function eventRow(l) {
+  const d = l.decoded;
+  const name = l.event ? l.event.replace(/\(.+\)$/, '') : null;
+  if (d?.kind === 'authorize' || d?.kind === 'revoke') {
+    return changeRow(d, { account: d.account }).replace('<div class="line">', `<div class="line"><span class="pill ${d.kind === 'revoke' ? 'bad' : 'ok'}">${esc(name)}</span>`).replace(/<b>(Authorize|Revoke)<\/b> /, '');
+  }
+  if (d?.kind === 'created') {
+    return `<div class="chg new"><span class="sign">★</span><div><div class="line"><span class="pill t6">${esc(name)}</span> ${addr(d.account)} <span class="muted">created by the Keystore</span></div><div class="meta"><span>Code hash <b>${actorIdText(d.codeHash)}</b></span><span>User salt <b>${actorIdText(d.userSalt)}</b></span></div></div></div>`;
+  }
+  const bad = l.event === 'ECDSADisabled()';
+  return `<div class="chg ${bad ? 'rm' : 'neutral'}"><span class="sign">${bad ? '🔒' : '•'}</span><div><div class="line">${name ? `<span class="pill ${bad ? 'bad' : 'ok'}">${esc(name)}</span>` : `<span class="muted mono">${short(l.topics[0] ?? 'anonymous')}</span>`} <span class="muted">emitted by</span> ${addr(l.address, l.address === KEYSTORE ? 'Keystore' : null)}</div>${!name && l.topics.length > 1 ? `<div class="meta mono">${l.topics.slice(1).map(esc).join(' ')}</div>` : ''}</div></div>`;
+}
+const logsHtml = (logs) => `<div class="evs">${logs.map(eventRow).join('')}</div>`;
 function ecdsaBanner(e, from) {
   if (e.disabledInTx) {
     const how = e.senderNow?.kind === 'eip7851'
@@ -125,13 +210,15 @@ function ecdsaBanner(e, from) {
 }
 function keystoreBanner(k, t) {
   if (!k || t.ecdsa.disabledInTx) return '';
-  const created = k.created.length ? `Created ${k.created.map((c) => addr(c.account)).join(', ')} with <span class="mono">Keystore.createAccount</span>. ` : '';
-  const added = k.authorized.map((a) => `${esc(a.algorithmName)} key ${short(a.actorId)} → ${addr(a.account)}`).join(', ');
-  const revoked = k.revoked.map((r) => `${r.isSelf ? 'the ECDSA actor of ' : `${short(r.actorId)} of `}${addr(r.account)}`).join(', ');
-  const upgrade = t.type !== 6 && k.authorized.length && !k.created.length && !k.revoked.length
-    ? '<div class="muted" style="margin-top:6px">Upgrade without disabling ECDSA: the EOA delegates to the DeleGator (EIP-7702) and its ECDSA-signed batch adds the post-quantum key as a second admin actor. ECDSA stays an admin actor in the Keystore and still controls the account at the protocol level; frame transactions are validated with the post-quantum key.</div>'
-    : '';
-  return `<div class="card" style="margin-top:14px">${keyPill} <b>Keystore changes</b><div style="margin-top:6px">${created}${added ? `Authorized ${added}. ` : ''}${revoked ? `Revoked ${revoked}.` : ''}</div>${upgrade}</div>`;
+  if (k.created.length) {
+    const keys = k.authorized.filter((a) => k.created.some((c) => c.account === a.account));
+    return k.created.map((c) => `<div class="card" style="margin-top:14px;border-color:#155e75"><div class="line" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">${keyPill} <b>New post-quantum account</b> ${addr(c.account)} <span class="muted">created by the Keystore with</span> ${keys.filter((a) => a.account === c.account).map((a) => `${keyChip(a)} ${scopeBadge(a)}`).join(' ')}</div></div>`).join('');
+  }
+  if (t.type !== 6 && k.authorized.length && !k.revoked.length) {
+    const a = k.authorized[0];
+    return `<div class="card" style="margin-top:14px;border-color:#4c3a99"><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">${keyPill} <b>Upgraded ${addr(a.account)} to post-quantum</b> <span class="muted">added</span> ${k.authorized.map((x) => `${keyChip(x)} ${scopeBadge(x)}`).join(' ')}</div><div class="muted" style="margin-top:8px">ECDSA was kept: it stays an admin actor in the Keystore and still controls the account at the protocol level. Frame transactions are validated with the post-quantum key.</div></div>`;
+  }
+  return '';
 }
 const copy = (v) => `<button onclick="navigator.clipboard.writeText('${v}');this.textContent='copied'" style="margin-left:6px;background:none;border:1px solid var(--line);color:var(--muted);border-radius:6px;font-size:11px;cursor:pointer;padding:1px 6px">copy</button>`;
 
@@ -189,11 +276,17 @@ async function address(a) {
   const p = d.proxy;
   const kind = d.isPQAccount || f || k?.pqActors ? '<span class="pill t6">◆ Post-quantum account</span>' : g ? `<span class="pill tx">${g.kind === 'setcodefrom' ? 'Migrated EOA' : 'EIP-7702 account'}</span>` : d.codeSize ? '<span class="pill tx">Contract</span>' : '<span class="pill tx">Account</span>';
   const origin = k?.created ? `<span class="pill tx">Keystore-created</span>` : g ? `<span class="pill tx">${g.kind === 'setcodefrom' ? 'Migrated EOA (SETCODEFROM)' : 'EIP-7702 EOA'}</span>` : '';
-  const actorRow = (x) => `<tr><td>${x.live ? '<span class="pill ok">live</span>' : '<span class="pill bad">revoked</span>'}</td><td><b>${esc(x.label)}</b><div class="mono muted" title="${x.actorId}">${short(x.actorId, 8)}</div></td><td>${x.authenticator ? addr(x.authenticator, x.authenticatorLabel) : '<span class="muted">—</span>'}</td><td>${x.scopeName ? esc(x.scopeName) : '<span class="muted">—</span>'}</td><td>${x.authorizedIn ? txLink(x.authorizedIn.hash, 5) : x.isSelf ? '<span class="muted">implicit (EOA key)</span>' : '<span class="muted">—</span>'}</td><td>${x.revokedIn ? txLink(x.revokedIn.hash, 5) : '<span class="muted">—</span>'}</td></tr>`;
-  const keystore = k ? `<h2>EIP-8130 Keystore actors</h2><div class="card" style="padding:4px 8px">
-      <div class="muted" style="padding:10px">Keys live in the canonical ${addr(KEYSTORE, 'Keystore')}, not in the account. Frame transactions are validated by <span class="mono">validateFrame()</span> → <span class="mono">Keystore.authenticateActor</span>, ERC-1271 by <span class="mono">isValidSignature</span> → <span class="mono">Keystore.validateSignature</span>. Admin actors (scope 0) can sign Keystore change batches. ${k.created ? `Created by ${txLink(k.created.hash, 5)} (block ${blockLink(k.created.blockNumber)}).` : ''}${k.locked ? ' <span class="pill bad">locked</span>' : ''}</div>
-      <table><thead><tr><th>Status</th><th>Actor</th><th>Authenticator</th><th>Scope</th><th>Authorized in</th><th>Revoked in</th></tr></thead><tbody>${k.actors.map(actorRow).join('')}</tbody></table>
-    </div>` : '';
+  const keyCard = (x) => `<div class="card key ${x.live ? 'live' : 'dead'}">
+      <div class="top">${keyChip(x)}${x.live ? '<span class="pill ok">● Active</span>' : '<span class="pill bad">Revoked</span>'}</div>
+      <div class="row"><span>Permission</span><span>${x.live ? scopeBadge(x) : '<span class="muted">—</span>'}</span></div>
+      <div class="row"><span>Authenticator</span><span>${x.isSelf ? '<span class="muted">native secp256k1</span>' : x.authenticator ? addr(x.authenticator, x.authenticatorLabel) : '<span class="muted">—</span>'}</span></div>
+      <div class="row"><span>Actor ID</span><span>${actorIdText(x.actorId)}</span></div>
+      <div class="row"><span>Added</span><span>${x.authorizedIn ? `${txLink(x.authorizedIn.hash, 5)} <span class="muted">${blockLink(x.authorizedIn.blockNumber)}</span>` : x.isSelf ? '<span class="muted">implicit, the EOA’s own key</span>' : '<span class="muted">—</span>'}</span></div>
+      ${x.revokedIn ? `<div class="row"><span>Removed</span><span>${txLink(x.revokedIn.hash, 5)} <span class="muted">${blockLink(x.revokedIn.blockNumber)}</span></span></div>` : ''}
+    </div>`;
+  const keystore = k ? `<h2>Keys · EIP-8130 Keystore</h2>
+      <div class="muted" style="margin:-4px 0 12px">Held in the canonical ${addr(KEYSTORE, 'Keystore')}, not in the account. ${k.created ? `Account created in ${txLink(k.created.hash, 5)}.` : ''}${k.locked ? ' <span class="pill bad">locked</span>' : ''}</div>
+      <div class="keys">${k.actors.map(keyCard).join('')}</div>` : '';
   const proxy = p ? `<h2>Account code</h2><div class="card kv">
       <div class="k">ERC-1167 proxy to</div><div class="v">${addr(p.implementation, p.implementationLabel)} <span class="muted">validates exactly like an upgraded EOA</span></div>
     </div>` : '';
@@ -218,7 +311,7 @@ async function address(a) {
     </div>
     ${delegation}${proxy}${keystore}${factory}
     <h2>Transactions</h2><div class="card" style="padding:4px 8px">${txTable(d.txs)}</div>
-    ${d.codeSize ? `<h2>Runtime code</h2><div class="bytes">${d.code}</div>` : ''}`;
+    ${d.codeSize ? `<h2>Runtime code</h2><details><summary>${num(d.codeSize)} bytes</summary><div class="bytes">${d.code}</div></details>` : ''}`;
 }
 
 function keystoreChecks(s) {
@@ -253,8 +346,13 @@ async function tx(hash) {
   const banner = ecdsaBanner(t.ecdsa, t.from) + keystoreBanner(t.keystoreChanges, t);
   if (t.type !== 6) {
     const auths = t.authorizations.length ? `<h2>Authorization list (EIP-7702)</h2><div class="card" style="padding:4px 8px"><table><thead><tr><th>#</th><th>Delegate</th><th>Chain</th><th>Nonce</th></tr></thead><tbody>${t.authorizations.map((a, i) => `<tr><td>${i}</td><td>${addr(a.address, a.addressLabel)}</td><td>${a.chainId || 'any'}</td><td>${a.nonce}</td></tr>`).join('')}</tbody></table></div>` : '';
-    const logs = t.logs.length ? `<h2>Logs (${t.logs.length})</h2><div class="card">${logsHtml(t.logs)}</div>` : '';
-    return `${head}${banner}${overview}${auths}<h2>Input</h2>${t.inputDecoded ? `<div style="margin-bottom:8px">${callText(t.inputDecoded)}</div>` : ''}<div class="bytes">${t.input}</div>${logs}<h2>Raw</h2><div class="bytes">${t.raw}</div>`;
+    const logs = t.logs.length ? `<h2>Events (${t.logs.length})</h2>${logsHtml(t.logs)}` : '';
+    const d = t.inputDecoded;
+    const batch = d?.keystoreChanges ? `<h2>Keystore change batch</h2>${batchCard(d.keystoreChanges)}` : '';
+    const input = d?.keystoreChanges
+      ? `<h2>Input</h2><details><summary>Raw calldata · ${num((t.input.length - 2) / 2)} bytes</summary><div class="bytes">${t.input}</div></details>`
+      : `<h2>Input</h2>${d ? `<div style="margin-bottom:8px">${callText(d)}</div>` : ''}<div class="bytes">${t.input}</div>`;
+    return `${head}${banner}${batch}${overview}${auths}${logs}${input}<h2>Raw</h2><details><summary>${num(t.rawSize)} bytes</summary><div class="bytes">${t.raw}</div></details>`;
   }
 
   const pq = t.signatures.find((s) => s.algorithm);
@@ -285,9 +383,12 @@ async function tx(hash) {
         ${f.value !== '0' ? `<div class="k">Value</div><div class="v mono">${eth(f.value)} ETH</div>` : ''}
         <div class="k">Execution gas</div><div class="v mono">${f.receipt ? `${num(used)} used of ` : ''}${num(f.executionGas)}<div class="gasbar"><span style="width:${Math.min(100, (100 * used) / Math.max(1, f.executionGas))}%"></span></div></div>
         <div class="k">State gas</div><div class="v mono">${f.receipt ? `${num(f.receipt.stateGasUsed)} used of ` : ''}${num(f.stateGas)}</div>
-        <div class="k">Data</div><div class="v mono">${f.dataDecoded ? `${callText(f.dataDecoded)}<br/>` : ''}${f.dataSize ? `${esc(f.data)} <span class="muted">(${f.dataSize} B)</span>` : '<span class="muted">empty</span>'}</div>
-        ${f.logs.length ? `<div class="k">Logs</div><div class="v">${logsHtml(f.logs)}</div>` : ''}
-      </div></div>`;
+        ${f.dataDecoded?.createAccount || f.dataDecoded?.keystoreChanges ? '' : `<div class="k">Data</div><div class="v mono">${f.dataDecoded ? `${callText(f.dataDecoded)}<br/>` : ''}${f.dataSize ? `${esc(f.data)} <span class="muted">(${f.dataSize} B)</span>` : '<span class="muted">empty</span>'}</div>`}
+      </div>
+      ${f.dataDecoded?.createAccount ? createCard(f.dataDecoded.createAccount) : f.dataDecoded?.keystoreChanges ? batchCard(f.dataDecoded.keystoreChanges) : ''}
+      ${f.dataDecoded?.createAccount || f.dataDecoded?.keystoreChanges ? `<details><summary>Raw frame data · ${num(f.dataSize)} bytes</summary><div class="bytes">${esc(f.data)}</div></details>` : ''}
+      ${f.logs.length ? `<div class="muted" style="margin:12px 0 6px;font-size:12px;text-transform:uppercase;letter-spacing:.05em">Events (${f.logs.length})</div>${logsHtml(f.logs)}` : ''}
+      </div>`;
   }).join('')}</div>`;
 
   const sigs = t.signatures.map((s) => `<div class="card">
