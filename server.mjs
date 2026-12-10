@@ -1,15 +1,18 @@
 // Frame Scan: a standalone local block explorer with EIP-8141 (type 0x06) support.
 // Decodes frame transactions from the node's raw bytes with its own RLP/EIP-8141
-// codec and verifies ML-DSA-44 and leanSPHINCS signatures independently. Shares no code with the wallet.
+// codec and verifies ML-DSA-44, leanSPHINCS, SLH-DSA and ECDSA signatures independently. Shares no code with the wallet.
 //
 // Usage: npm start   → http://127.0.0.1:8780   (env: RPC, PORT, KEYSTORE, PQ_DELEGATOR)
+import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import { ml_dsa44 } from '@noble/post-quantum/ml-dsa.js';
+import { slh_dsa_sha2_128s } from '@noble/post-quantum/slh-dsa.js';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 
 import { decodeFrameTx, fromHex, hex, MODES, reencode, SCHEMES, sigHash, txHash } from './lib/frame-tx.mjs';
+import * as rlp from './lib/rlp.mjs';
 
 const PORT = Number(process.env.PORT ?? 8780);
 // Canonical EIP-8130 Keystore: holds every account's actors (keys) and authenticates them.
@@ -30,14 +33,39 @@ const SCAN_DEPTH = 20_000;
 // EIP-7702 delegation indicator, and the legacy EIP-7851 variant marking a permanently disabled ECDSA authority.
 const DELEGATION_PREFIX = '0xef0100';
 const DELEGATION_PREFIX_ECDSA_DISABLED = '0xef0101';
+const SECP256K1_HALF_N = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
+// Signed fields of the typed transactions (all but y_parity, r, s).
+const TX_FIELDS = {
+  1: 'chainId, nonce, gasPrice, gas, to, value, data, accessList',
+  2: 'chainId, nonce, maxPriorityFeePerGas, maxFeePerGas, gas, to, value, data, accessList',
+  3: 'chainId, nonce, maxPriorityFeePerGas, maxFeePerGas, gas, to, value, data, accessList, maxFeePerBlobGas, blobVersionedHashes',
+  4: 'chainId, nonce, maxPriorityFeePerGas, maxFeePerGas, gas, to, value, data, accessList, authorizationList',
+};
 const PQ_KEY_SELECTOR = selector('pqKey()');
 const PQ_KEY_HASH_SELECTOR = selector('pqKeyHash()');
 
-// leanSPHINCS verifier compiled to WebAssembly (no imports), from the lean-sphincs-wasm crate.
-const leanSphincs = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(join(import.meta.dirname, 'lib/lean-sphincs.wasm')))).exports;
+// leanSPHINCS reference EVM verifier (github.com/ethereum/lean-sphincs, see the file header for provenance). We run our
+// own copy of its runtime code with an eth_call state override at a scratch address, so the result does not depend on
+// the code deployed on-chain; separately we report whether the deployed verifier's code is the same.
+const LEAN_SPHINCS_RUNTIME = `0x${readFileSync(join(import.meta.dirname, 'lib/lean-sphincs-verifier.hex'), 'utf8')
+  .split('\n')
+  .filter((l) => l.trim() && !l.startsWith('#'))
+  .join('')
+  .trim()}`.toLowerCase();
+const LEAN_SPHINCS_VERIFIER = '0x9dc12f1031768281e43d0f113b271aa8abf7394e';
+const LEAN_SPHINCS_VERIFY_SELECTOR = selector('verify(bytes32,bytes32,bytes32,bytes32,bytes)');
+const SCRATCH_VERIFIER = '0x00000000000000000000000000000000f5ca7c11';
+// Authenticator of the removed leanSPHINCS precompile (0x13) and its parameter set (32 B key, 7740 B signature).
+const LEGACY_LEAN_SPHINCS = {
+  authenticator: '0x345aaf9d8b1c9b747865b12c33ae7f011039e5db',
+  name: 'leanSPHINCS (legacy parameter set)',
+  precompile: '0x0000000000000000000000000000000000000013',
+  publicKeySize: 32,
+  signatureSize: 7740,
+};
 
 // Post-quantum algorithms: legacy on-chain IDs (pqKey() / factory account code) and EIP-8130 authenticators.
-const PQ_ALGORITHMS = {
+export const PQ_ALGORITHMS = {
   1: {
     authenticator: '0x644fad4b11768342cda03a9ae42cef49e3a4bd5f',
     name: 'ML-DSA-44 (FIPS 204)',
@@ -48,13 +76,23 @@ const PQ_ALGORITHMS = {
     verifier: '@noble/post-quantum',
   },
   2: {
-    authenticator: '0x345aaf9d8b1c9b747865b12c33ae7f011039e5db',
+    authenticator: '0x918df38365496d7f930650869494edc5594771b7',
     name: 'leanSPHINCS',
-    precompile: '0x0000000000000000000000000000000000000013',
-    publicKeySize: Number(leanSphincs.public_key_size()),
-    signatureSize: Number(leanSphincs.signature_size()),
+    precompile: null,
+    publicKeySize: 36,
+    signatureSize: 5646,
     verify: verifyLeanSphincs,
-    verifier: 'lean-sphincs WASM',
+    verifier: 'bundled lean-sphincs reference verifier (eth_call with state override)',
+    verifierContract: LEAN_SPHINCS_VERIFIER,
+  },
+  3: {
+    authenticator: '0x3e0829019e87dee11c77d4622bca9a9dccbae49c',
+    name: 'SLH-DSA-SHA2-128s (FIPS 205)',
+    precompile: '0x0000000000000000000000000000000000000014',
+    publicKeySize: 32,
+    signatureSize: 7856,
+    verify: (signature, message, publicKey) => slh_dsa_sha2_128s.verify(signature, message, publicKey),
+    verifier: '@noble/post-quantum',
   },
 };
 
@@ -102,12 +140,16 @@ const CHANNELS = ['Local', 'Multichain'];
 const KNOWN = {
   '0x0000000000000000000000000000000000000001': 'secp256k1 (ECDSA) authenticator',
   '0x0000000000000000000000000000000000000012': 'ML-DSA-44 precompile',
-  '0x0000000000000000000000000000000000000013': 'leanSPHINCS precompile',
+  '0x0000000000000000000000000000000000000013': 'leanSPHINCS precompile (removed)',
+  '0x0000000000000000000000000000000000000014': 'SLH-DSA-SHA2-128s precompile',
   '0x000000000000000000000000000000000000dead': 'Burn (0xdEaD)',
   '0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266': 'Faucet (dev key 0)',
   [KEYSTORE]: 'EIP-8130 Keystore',
   [PQ_ALGORITHMS[1].authenticator]: 'ML-DSA-44 Authenticator',
   [PQ_ALGORITHMS[2].authenticator]: 'leanSPHINCS Authenticator',
+  [PQ_ALGORITHMS[3].authenticator]: 'SLH-DSA-SHA2-128s Authenticator',
+  [LEGACY_LEAN_SPHINCS.authenticator]: 'leanSPHINCS Authenticator (legacy precompile)',
+  [LEAN_SPHINCS_VERIFIER]: 'leanSPHINCS reference verifier',
   '0x3ab56364c71ac5a233846620f75f62e033edd914': 'PQ Frame Validator',
   '0x86eb57b4ad5cd268a2ea9bbc98119c7c0f3e88df': 'PQ ECDSA Migrator (Keystore + SETCODEFROM)',
   '0x05aa04330df0b7ef683e272388c20c85d5c9b51e': 'PQ Frame Validator v0.4.0',
@@ -213,6 +255,7 @@ async function getAddress(address) {
     label: KNOWN[address] ?? null,
     nonce: Number(nonce),
     proxy: parseProxy(code),
+    referenceVerifier: address === LEAN_SPHINCS_VERIFIER ? await getLeanVerifierCodeMatch() : null,
     txs,
   };
 }
@@ -297,21 +340,29 @@ function describeActor(account, actorId, config) {
   const algorithmId = authenticatorAlgorithm(authenticator);
   return {
     algorithmId,
-    algorithmName: algorithmId ? algorithmName(algorithmId) : authenticator === K1_AUTHENTICATOR ? 'secp256k1 (ECDSA)' : null,
+    algorithmName: algorithmId ? authenticatorAlgo(authenticator).name : authenticator === K1_AUTHENTICATOR ? 'secp256k1 (ECDSA)' : null,
     authenticator,
     authenticatorLabel: KNOWN[authenticator] ?? null,
     expiry: config?.expiry ?? 0,
     isSelf,
-    label: isSelf ? 'ECDSA (account key)' : algorithmId ? `${algorithmName(algorithmId)} key` : 'actor',
+    label: isSelf ? 'ECDSA (account key)' : algorithmId ? `${authenticatorAlgo(authenticator).name} key` : 'actor',
     live,
     scope: config?.scope ?? null,
     scopeName: config && live ? scopeName(config.scope) : null,
   };
 }
 
+// Algorithm ID of an authenticator; the legacy leanSPHINCS authenticator keeps ID 2 (same algorithm, old parameters).
 function authenticatorAlgorithm(authenticator) {
+  if (authenticator?.toLowerCase() === LEGACY_LEAN_SPHINCS.authenticator) return 2;
   const id = Object.keys(PQ_ALGORITHMS).find((k) => PQ_ALGORITHMS[k].authenticator === authenticator?.toLowerCase());
   return id ? Number(id) : null;
+}
+
+// The algorithm parameters an authenticator verifies with: the current set, or the removed precompile's.
+function authenticatorAlgo(authenticator) {
+  if (authenticator?.toLowerCase() === LEGACY_LEAN_SPHINCS.authenticator) return LEGACY_LEAN_SPHINCS;
+  return PQ_ALGORITHMS[authenticatorAlgorithm(authenticator)] ?? null;
 }
 
 function scopeName(scope) {
@@ -419,17 +470,144 @@ function algorithmWord(id) {
   return word;
 }
 
-function verifyLeanSphincs(signature, message, publicKey) {
-  if (message.length !== 32) return false;
-  const { alloc, dealloc, memory, verify_signature } = leanSphincs;
-  const sizes = [publicKey.length, 32, signature.length];
-  const ptrs = sizes.map((n) => alloc(n));
-  try {
-    [publicKey, message, signature].forEach((bytes, i) => new Uint8Array(memory.buffer, ptrs[i], bytes.length).set(bytes));
-    return verify_signature(...ptrs) === 1;
-  } finally {
-    ptrs.forEach((p, i) => dealloc(p, sizes[i]));
+// The leanSPHINCS authenticator signs the 36-byte message hash ‖ 0x00000000.
+function verifyLeanSphincs(signature, hash, publicKey) {
+  if (hash.length !== 32) return false;
+  return verifyLeanSphincsMessage(signature, new Uint8Array([...hash, 0, 0, 0, 0]), publicKey);
+}
+
+// verify(bytes32 P, bytes32 root, bytes32 m0, bytes32 m1, bytes sig) of our bundled copy of the reference verifier,
+// run with eth_call at a scratch address: P and root are the 18-byte halves of the key and m1 the message's bytes 32 to
+// 35, each at the start of its word. The verifier returns false (it does not revert) for any invalid input.
+export async function verifyLeanSphincsMessage(signature, message, publicKey) {
+  if (publicKey.length !== 36 || message.length !== 36) return false;
+  const word = (b) => Buffer.from(b).toString('hex').padEnd(64, '0');
+  const length = signature.length.toString(16).padStart(64, '0');
+  const sig = Buffer.from(signature).toString('hex').padEnd(Math.ceil(signature.length / 32) * 64, '0');
+  const data = `${LEAN_SPHINCS_VERIFY_SELECTOR}${word(publicKey.subarray(0, 18))}${word(publicKey.subarray(18))}${word(message.subarray(0, 32))}${word(message.subarray(32))}${(160).toString(16).padStart(64, '0')}${length}${sig}`;
+  const result = await rpc('eth_call', [{ data, gas: '0x2faf080', to: SCRATCH_VERIFIER }, 'latest', { [SCRATCH_VERIFIER]: { code: LEAN_SPHINCS_RUNTIME } }]);
+  return /^0x0{63}1$/u.test(result ?? '');
+}
+
+// Whether the deployed reference verifier runs the same code as our bundled copy: byte for byte, and with the trailing
+// CBOR metadata (a hash of the compiler metadata, which depends on source paths) stripped from both.
+let leanVerifierCodeMatch = null;
+async function getLeanVerifierCodeMatch() {
+  if (leanVerifierCodeMatch) return leanVerifierCodeMatch;
+  const code = (await rpc('eth_getCode', [LEAN_SPHINCS_VERIFIER, 'latest']).catch(() => null))?.toLowerCase() ?? '0x';
+  const result = {
+    address: LEAN_SPHINCS_VERIFIER,
+    bundledSize: (LEAN_SPHINCS_RUNTIME.length - 2) / 2,
+    deployedSize: (code.length - 2) / 2,
+    executableMatches: code.length > 2 && stripMetadata(code) === stripMetadata(LEAN_SPHINCS_RUNTIME),
+    exactMatch: code === LEAN_SPHINCS_RUNTIME,
+  };
+  if (result.deployedSize) leanVerifierCodeMatch = result;
+  return result;
+}
+
+// Solidity appends CBOR metadata followed by its 2-byte length.
+function stripMetadata(code) {
+  const length = parseInt(code.slice(-4), 16);
+  return Number.isFinite(length) && length * 2 + 4 < code.length - 2 ? code.slice(0, -(length * 2 + 4)) : code;
+}
+
+// ECDSA signature of a regular (type 0-4) transaction: the signing hash recomputed from the raw bytes (the payload
+// without v, r, s; EIP-155 for legacy), the signer recovered from it, and each EIP-7702 authorization's authority.
+export function analyzeEcdsaTx(raw, from) {
+  const type = raw[0] < 0x7f ? raw[0] : null;
+  let fields = rlp.decode(type === null ? raw : raw.subarray(1));
+  // EIP-4844 network form: [tx_payload, blobs, commitments, proofs].
+  if (type === 3 && Array.isArray(fields[0])) fields = fields[0];
+  const [vField, rField, sField] = fields.slice(-3);
+  const unsigned = fields.slice(0, -3);
+  const v = toBigInt(vField);
+  let chainId = null;
+  let yParity;
+  let preimage;
+  let payload;
+  if (type === null) {
+    if (v >= 35n) {
+      chainId = (v - 35n) / 2n;
+      yParity = Number((v - 35n) % 2n);
+      preimage = rlp.encode([...unsigned, uintBytes(chainId), new Uint8Array(), new Uint8Array()]);
+      payload = 'rlp([nonce, gasPrice, gas, to, value, data, chainId, 0, 0]) (EIP-155)';
+    } else {
+      yParity = Number(v - 27n);
+      preimage = rlp.encode(unsigned);
+      payload = 'rlp([nonce, gasPrice, gas, to, value, data]) (pre-EIP-155)';
+    }
+  } else {
+    chainId = toBigInt(unsigned[0]);
+    yParity = Number(v);
+    preimage = new Uint8Array([type, ...rlp.encode(unsigned)]);
+    payload = `0x0${type} ‖ rlp([${TX_FIELDS[type] ?? '…'}])`;
   }
+  const signingHash = keccak_256(preimage);
+  const r = toBigInt(rField);
+  const s = toBigInt(sField);
+  const recovered = recoverAddress(signingHash, r, s, yParity);
+  const authorizations = type === 4 ? unsigned[9].map((a) => analyzeAuthorization(a)) : [];
+  return {
+    authorizations,
+    chainId,
+    lowS: s <= SECP256K1_HALF_N,
+    payload,
+    r: word32(r),
+    recovered: recovered.address,
+    recoveryError: recovered.error,
+    s: word32(s),
+    scheme: 'ECDSA secp256k1',
+    signerMatchesFrom: recovered.address === from,
+    signingHash: hex(signingHash),
+    signingPreimageSize: preimage.length,
+    txType: type ?? 0,
+    v: type === null ? v : null,
+    verifier: '@noble/curves secp256k1',
+    yParity,
+  };
+}
+
+// EIP-7702 authorization [chain_id, address, nonce, y_parity, r, s], signed over keccak256(0x05 ‖ rlp([chain_id, address, nonce])).
+function analyzeAuthorization(item) {
+  const [chainId, address, nonce, yParity, r, s] = item;
+  const signingHash = keccak_256(new Uint8Array([0x05, ...rlp.encode([chainId, address, nonce])]));
+  const recovered = recoverAddress(signingHash, toBigInt(r), toBigInt(s), Number(toBigInt(yParity)));
+  return {
+    address: hex(address),
+    addressLabel: KNOWN[hex(address)] ?? null,
+    authority: recovered.address,
+    authorityLabel: recovered.address ? KNOWN[recovered.address] ?? null : null,
+    chainId: Number(toBigInt(chainId)),
+    lowS: toBigInt(s) <= SECP256K1_HALF_N,
+    nonce: Number(toBigInt(nonce)),
+    r: word32(toBigInt(r)),
+    recoveryError: recovered.error,
+    s: word32(toBigInt(s)),
+    signingHash: hex(signingHash),
+    yParity: Number(toBigInt(yParity)),
+  };
+}
+
+function recoverAddress(hash, r, s, yParity) {
+  try {
+    const point = new secp256k1.Signature(r, s, yParity).recoverPublicKey(hash);
+    return { address: hex(keccak_256(point.toBytes(false).subarray(1)).subarray(12)), error: null };
+  } catch (error) {
+    return { address: null, error: String(error?.message ?? error) };
+  }
+}
+
+function toBigInt(b) {
+  return b.length ? BigInt(hex(b)) : 0n;
+}
+
+function uintBytes(n) {
+  return n === 0n ? new Uint8Array() : fromHex(n.toString(16).padStart(Math.ceil(n.toString(16).length / 2) * 2, '0'));
+}
+
+function word32(n) {
+  return `0x${n.toString(16).padStart(64, '0')}`;
 }
 
 function decodeLogs(logs) {
@@ -465,7 +643,7 @@ function keyInfo(account, actorId, authenticator = null, scope = null) {
   return {
     actorId: actorId.toLowerCase(),
     algorithmId,
-    algorithmName: algorithmId ? algorithmName(algorithmId) : auth === K1_AUTHENTICATOR ? 'ECDSA' : null,
+    algorithmName: algorithmId ? authenticatorAlgo(auth).name : auth === K1_AUTHENTICATOR ? 'ECDSA' : null,
     authenticator: auth,
     authenticatorLabel: KNOWN[auth] ?? null,
     isSelf,
@@ -511,7 +689,7 @@ function decodeAccountChanges(data) {
     signatureSize: (signature.length - 2) / 2 - 20,
     signer,
     signerLabel: KNOWN[signer] ?? null,
-    signerName: signer === K1_AUTHENTICATOR ? 'ECDSA' : (authenticatorAlgorithm(signer) ? algorithmName(authenticatorAlgorithm(signer)) : KNOWN[signer] ?? signer),
+    signerName: signer === K1_AUTHENTICATOR ? 'ECDSA' : (authenticatorAlgo(signer)?.name ?? KNOWN[signer] ?? signer),
   };
 }
 
@@ -622,15 +800,24 @@ async function getTransaction(hash) {
   };
   const keystoreChanges = summarizeKeystoreLogs(allLogs);
   if (type !== 6) {
+    let signature = null;
+    try {
+      signature = analyzeEcdsaTx(raw, from);
+    } catch (error) {
+      signature = { error: String(error?.message ?? error), scheme: 'ECDSA secp256k1' };
+    }
     return {
       ...base,
-      authorizations: (node.authorizationList ?? []).map((a) => ({
-        address: a.address.toLowerCase(),
-        addressLabel: KNOWN[a.address.toLowerCase()] ?? null,
-        chainId: Number(a.chainId),
-        nonce: Number(a.nonce),
-      })),
+      authorizations:
+        signature?.authorizations ??
+        (node.authorizationList ?? []).map((a) => ({
+          address: a.address.toLowerCase(),
+          addressLabel: KNOWN[a.address.toLowerCase()] ?? null,
+          chainId: Number(a.chainId),
+          nonce: Number(a.nonce),
+        })),
       ecdsa,
+      ecdsaSignature: signature,
       keystoreChanges,
       gasLimit: BigInt(node.gas),
       input: node.input,
@@ -692,17 +879,16 @@ async function analyzeFrameTx(raw, node, receipt) {
     const keystoreEntry = s.scheme === 0 ? await analyzeKeystoreEntry(s, sender, signedHash, { createAccount, delegation, senderProxy }) : null;
     if (keystoreEntry) return Object.assign(entry, keystoreEntry);
     // Legacy entries hold publicKey || signature; the algorithm is identified by the total length.
-    const algorithmId = Number(
-      Object.keys(PQ_ALGORITHMS).find((id) => PQ_ALGORITHMS[id].publicKeySize + PQ_ALGORITHMS[id].signatureSize === s.signature.length),
-    );
-    const algo = PQ_ALGORITHMS[algorithmId];
+    const isLegacyLean = s.signature.length === LEGACY_LEAN_SPHINCS.publicKeySize + LEGACY_LEAN_SPHINCS.signatureSize;
+    const algorithmId = isLegacyLean
+      ? 2
+      : Number(Object.keys(PQ_ALGORITHMS).find((id) => PQ_ALGORITHMS[id].publicKeySize + PQ_ALGORITHMS[id].signatureSize === s.signature.length));
+    const algo = isLegacyLean ? LEGACY_LEAN_SPHINCS : PQ_ALGORITHMS[algorithmId];
     if (s.scheme !== 0 || !algo) return entry;
 
     const publicKey = s.signature.subarray(0, algo.publicKeySize);
     const signature = s.signature.subarray(algo.publicKeySize);
     const message = s.message === '0x' ? signedHash : fromHex(s.message);
-    const tampered = message.slice();
-    tampered[0] ^= 1;
     const keyHash = hex(keccak_256(publicKey));
     const keyData = hex(new Uint8Array([...algorithmWord(algorithmId), ...fromHex(keyHash)]));
     const committedKeyHash = committed?.keyHash ?? null;
@@ -724,15 +910,12 @@ async function analyzeFrameTx(raw, node, receipt) {
       derivedAddressMatchesSender: derivedAddress === sender,
       keyData,
       keyHash,
-      precompile: algo.precompile,
       publicKey: hex(publicKey),
       publicKeySize: publicKey.length,
       signature: hex(signature),
       signatureSize: signature.length,
-      tamperedVerifies: algo.verify(signature, tampered, publicKey),
       format: 'legacy',
-      verifier: algo.verifier,
-      verifies: algo.verify(signature, message, publicKey),
+      ...(await verifyEntry(algo, signature, message, publicKey)),
     });
   }));
 
@@ -795,14 +978,12 @@ async function analyzeKeystoreEntry(s, sender, signedHash, { createAccount, dele
   if (s.signature.length < 20) return null;
   const authenticator = hex(s.signature.subarray(0, 20));
   const algorithmId = authenticatorAlgorithm(authenticator);
-  const algo = PQ_ALGORITHMS[algorithmId];
+  const algo = authenticatorAlgo(authenticator);
   if (!algo || s.signature.length !== 20 + algo.publicKeySize + algo.signatureSize) return null;
 
   const publicKey = s.signature.subarray(20, 20 + algo.publicKeySize);
   const signature = s.signature.subarray(20 + algo.publicKeySize);
   const message = s.message === '0x' ? signedHash : fromHex(s.message);
-  const tampered = message.slice();
-  tampered[0] ^= 1;
   const actorId = hex(keccak_256(publicKey));
   const [config, ecdsaConfig] = await Promise.all([
     readActorConfig(sender, actorId),
@@ -832,16 +1013,36 @@ async function analyzeKeystoreEntry(s, sender, signedHash, { createAccount, dele
     ecdsaActorLive: Boolean(ecdsaConfig && !/^0x0{40}$/u.test(ecdsaConfig.authenticator)),
     format: 'keystore',
     keyHash: actorId,
-    precompile: algo.precompile,
     publicKey: hex(publicKey),
     publicKeySize: publicKey.length,
     senderProxy,
     signature: hex(signature),
     signatureSize: signature.length,
-    tamperedVerifies: algo.verify(signature, tampered, publicKey),
-    verifier: algo.verifier,
-    verifies: algo.verify(signature, message, publicKey),
+    ...(await verifyEntry(algo, signature, message, publicKey)),
   };
+}
+
+// Verify a PQ signature locally, with a negative control over the message with one bit flipped. Signatures of the
+// legacy leanSPHINCS parameter set (its precompile is gone) are reported as not verified.
+async function verifyEntry(algo, signature, message, publicKey) {
+  const tampered = Uint8Array.from(message);
+  tampered[0] ^= 1;
+  const common = {
+    legacyParameters: algo === LEGACY_LEAN_SPHINCS,
+    onChainVerifier: algo.verifierContract
+      ? { address: algo.verifierContract, kind: 'contract', label: KNOWN[algo.verifierContract] }
+      : { address: algo.precompile, kind: 'precompile', label: KNOWN[algo.precompile] },
+    precompile: algo.precompile,
+    referenceVerifierCode: algo.verifierContract ? await getLeanVerifierCodeMatch() : null,
+    verifier: algo.verifier ?? 'none (legacy parameter set)',
+  };
+  if (!algo.verify) return { ...common, tamperedVerifies: null, verificationError: null, verifies: null };
+  try {
+    const [verifies, tamperedVerifies] = await Promise.all([algo.verify(signature, message, publicKey), algo.verify(signature, tampered, publicKey)]);
+    return { ...common, tamperedVerifies, verificationError: null, verifies };
+  } catch (error) {
+    return { ...common, tamperedVerifies: null, verificationError: String(error?.message ?? error), verifies: false };
+  }
 }
 
 // Cross-check our decoding against the node's own JSON view of the transaction.

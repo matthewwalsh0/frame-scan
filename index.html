@@ -71,6 +71,7 @@
   .check .ic { width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font-weight: 800; flex: none; font-size: 12px; }
   .check.pass .ic { background: #0b2416; color: var(--ok); border: 1px solid #14532d; }
   .check.fail .ic { background: #2a0c0c; color: var(--bad); border: 1px solid #7f1d1d; }
+  .check.skip .ic { background: #2a1a06; color: var(--warn); border: 1px solid #78350f; }
   .check small { color: var(--muted); display: block; }
   .bytes { font: 11.5px/1.55 var(--mono); color: #b6bdd0; background: #0a0c11; border: 1px solid var(--line); border-radius: 10px; padding: 12px; max-height: 160px; overflow: auto; word-break: break-all; }
   .bytes.pk { border-left: 3px solid var(--accent2); } .bytes.sig { border-left: 3px solid var(--accent); }
@@ -309,6 +310,10 @@ async function address(a) {
       <div class="card stat"><div class="k">Code</div><div class="v">${d.codeSize ? `${num(d.codeSize)} B` : 'none'}</div></div>
       <div class="card stat"><div class="k">Transactions</div><div class="v">${d.txs.length}</div></div>
     </div>
+    ${d.referenceVerifier ? `<h2>Reference verifier</h2><div class="card kv">
+      <div class="k">Code</div><div class="v">${codeMatchText(d.referenceVerifier)}</div>
+      <div class="k">Compared with</div><div class="v muted">LeanSphincs runtime from github.com/ethereum/lean-sphincs (evm/src/LeanSphincs.sol), compiled with solc 0.8.33 and bundled in Frame Scan, which runs its own copy to verify leanSPHINCS signatures</div>
+    </div>` : ''}
     ${delegation}${proxy}${keystore}${factory}
     <h2>Transactions</h2><div class="card" style="padding:4px 8px">${txTable(d.txs)}</div>
     ${d.codeSize ? `<h2>Runtime code</h2><details><summary>${num(d.codeSize)} bytes</summary><div class="bytes">${d.code}</div></details>` : ''}`;
@@ -325,8 +330,62 @@ function keystoreChecks(s) {
   ].join('');
 }
 
+// pass === null: not checked (shown as skipped).
 function check(pass, title, detail) {
-  return `<div class="check ${pass ? 'pass' : 'fail'}"><div class="ic">${pass ? '✓' : '✕'}</div><div><b>${title}</b><small>${detail}</small></div></div>`;
+  const state = pass === null ? 'skip' : pass ? 'pass' : 'fail';
+  return `<div class="check ${state}"><div class="ic">${pass === null ? '–' : pass ? '✓' : '✕'}</div><div><b>${title}</b><small>${detail}</small></div></div>`;
+}
+
+// On-chain verifier of a PQ signature: a precompile, or the leanSPHINCS reference verifier contract.
+const onChainText = (s) => s.onChainVerifier?.kind === 'contract'
+  ? `${esc(s.onChainVerifier.label ?? 'verifier')} ${short(s.onChainVerifier.address, 4)}`
+  : `${esc(s.onChainVerifier?.label ?? `${s.algorithm} precompile`)} 0x${parseInt(s.onChainVerifier?.address ?? s.precompile, 16).toString(16)}`;
+const verifyPill = (s) => s.verifies === null
+  ? '<span class="pill skip">legacy parameter set · not verified</span>'
+  : s.verifies ? '<span class="pill ok">✓ valid</span>' : `<span class="pill bad">✕ invalid</span>${s.verificationError ? ` <span class="muted">${esc(s.verificationError)}</span>` : ''}`;
+const codeMatchText = (c) => c.exactMatch
+  ? '<span class="pill ok">✓ identical</span> <span class="muted">byte for byte</span>'
+  : c.executableMatches
+    ? '<span class="pill ok">✓ code matches</span> <span class="muted">identical except the trailing CBOR metadata hash (compiler metadata, depends on source paths)</span>'
+    : `<span class="pill bad">✕ differs</span> <span class="muted">deployed ${num(c.deployedSize)} B vs bundled ${num(c.bundledSize)} B</span>`;
+const signedMessageRow = (t, s) => s.algorithmId === 2 && !s.legacyParameters
+  ? `<div class="k">Signed message</div><div class="v mono">${t.sigHash}<span class="muted">00000000</span> <span class="muted">(36 B: the sig hash ‖ 4 zero bytes, as the leanSPHINCS authenticator signs it)</span></div>`
+  : `<div class="k">Signed message</div><div class="v mono">${t.sigHash} <span class="muted">(keccak256 of the tx with empty-msg signature bytes elided)</span></div>`;
+const referenceRow = (s) => s.referenceVerifierCode ? `<div class="k">Reference verifier code</div><div class="v">${codeMatchText(s.referenceVerifierCode)} <span class="muted">${addr(s.referenceVerifierCode.address, 'deployed verifier')} vs the bundled lean-sphincs runtime</span></div>` : '';
+
+// ECDSA (secp256k1) signature of a regular transaction, recovered locally.
+function ecdsaCard(e, t) {
+  if (e.error) return `<div class="card"><div class="frame-head"><span class="idx">SIGNATURE</span><span class="pill t6">${esc(e.scheme)}</span><span class="pill bad">could not decode</span><span class="muted">${esc(e.error)}</span></div></div>`;
+  const parity = e.v != null ? `v ${e.v}${e.chainId != null ? ` <span class="muted">= chainId × 2 + 35 + yParity → yParity ${e.yParity}</span>` : ` <span class="muted">(27 + yParity, pre-EIP-155) → yParity ${e.yParity}</span>`}` : `${e.yParity}`;
+  return `<div class="card">
+    <div class="frame-head"><span class="idx">SIGNATURE</span><span class="pill t6">${esc(e.scheme)}</span>${e.signerMatchesFrom ? '<span class="pill ok">✓ signer = from</span>' : '<span class="pill bad">✕ signer ≠ from</span>'}<span class="muted">65 bytes · r ‖ s ‖ ${e.v != null ? 'v' : 'yParity'} · type ${e.txType}${e.chainId != null ? ` · chain ${e.chainId}` : ''}</span></div>
+    <div class="sigmap"><div style="flex:32;background:var(--accent2)">r · 32 B</div><div style="flex:32;background:var(--accent)">s · 32 B</div><div style="flex:8;background:var(--warn);min-width:90px">${e.v != null ? 'v' : 'yParity'}</div></div>
+    <div class="kv">
+      <div class="k">Signing hash</div><div class="v mono">${e.signingHash} <span class="muted">keccak256(${esc(e.payload)}), recomputed from the raw bytes (${num(e.signingPreimageSize)} B)</span></div>
+      <div class="k">${e.v != null ? 'v' : 'yParity'}</div><div class="v mono">${parity}</div>
+      <div class="k">r</div><div class="v mono">${e.r}</div>
+      <div class="k">s</div><div class="v mono">${e.s} ${e.lowS ? '<span class="pill ok">low-s</span>' : '<span class="pill bad">high-s</span>'}</div>
+      <div class="k">Recovered signer</div><div class="v">${e.recovered ? addr(e.recovered, t.fromLabel) : `<span class="pill bad">recovery failed</span> <span class="muted">${esc(e.recoveryError)}</span>`} ${e.signerMatchesFrom ? '<span class="pill ok">= from</span>' : `<span class="pill bad">≠ from</span> <span class="muted">from is ${addr(t.from)}</span>`}</div>
+      <div class="k">Local verification</div><div class="v">${e.signerMatchesFrom ? '<span class="pill ok">✓ valid</span>' : '<span class="pill bad">✕ invalid</span>'} <span class="muted">${esc(e.verifier)} public key recovery · address = keccak256(public key)[12:]</span></div>
+    </div>
+  </div>`;
+}
+
+// EIP-7702 authorization tuple and its authority, recovered locally.
+function authorizationCard(a, i, t) {
+  if (!a.signingHash) return `<div class="card"><div class="frame-head"><span class="idx">AUTHORIZATION ${i}</span><span class="pill tx">EIP-7702</span></div><div class="kv"><div class="k">Delegate</div><div class="v">${addr(a.address, a.addressLabel)}</div><div class="k">Chain / nonce</div><div class="v mono">${a.chainId || 'any'} / ${a.nonce}</div></div></div>`;
+  return `<div class="card">
+    <div class="frame-head"><span class="idx">AUTHORIZATION ${i}</span><span class="pill t6">EIP-7702 · ECDSA secp256k1</span>${a.authority ? `<span class="pill ok">authority recovered</span>` : '<span class="pill bad">recovery failed</span>'}${a.authority && a.authority === t.from ? '<span class="pill tx">authority = tx sender</span>' : ''}</div>
+    <div class="kv">
+      <div class="k">Authority</div><div class="v">${a.authority ? addr(a.authority, a.authorityLabel) : `<span class="muted">${esc(a.recoveryError)}</span>`} <span class="muted">recovered with @noble/curves</span></div>
+      <div class="k">Delegates to</div><div class="v">${addr(a.address, a.addressLabel)}</div>
+      <div class="k">Chain / nonce</div><div class="v mono">${a.chainId || 'any (0)'} / ${a.nonce}</div>
+      <div class="k">Signing hash</div><div class="v mono">${a.signingHash} <span class="muted">keccak256(0x05 ‖ rlp([chain_id, address, nonce]))</span></div>
+      <div class="k">yParity</div><div class="v mono">${a.yParity}</div>
+      <div class="k">r</div><div class="v mono">${a.r}</div>
+      <div class="k">s</div><div class="v mono">${a.s} ${a.lowS ? '<span class="pill ok">low-s</span>' : '<span class="pill bad">high-s</span>'}</div>
+    </div>
+  </div>`;
 }
 
 async function tx(hash) {
@@ -345,14 +404,15 @@ async function tx(hash) {
     </div>`;
   const banner = ecdsaBanner(t.ecdsa, t.from) + keystoreBanner(t.keystoreChanges, t);
   if (t.type !== 6) {
-    const auths = t.authorizations.length ? `<h2>Authorization list (EIP-7702)</h2><div class="card" style="padding:4px 8px"><table><thead><tr><th>#</th><th>Delegate</th><th>Chain</th><th>Nonce</th></tr></thead><tbody>${t.authorizations.map((a, i) => `<tr><td>${i}</td><td>${addr(a.address, a.addressLabel)}</td><td>${a.chainId || 'any'}</td><td>${a.nonce}</td></tr>`).join('')}</tbody></table></div>` : '';
+    const sig = t.ecdsaSignature ? `<h2>Signature</h2>${ecdsaCard(t.ecdsaSignature, t)}` : '';
+    const auths = t.authorizations.length ? `<h2>Authorization list (EIP-7702)</h2><div class="grid">${t.authorizations.map((a, i) => authorizationCard(a, i, t)).join('')}</div>` : '';
     const logs = t.logs.length ? `<h2>Events (${t.logs.length})</h2>${logsHtml(t.logs)}` : '';
     const d = t.inputDecoded;
     const batch = d?.keystoreChanges ? `<h2>Keystore change batch</h2>${batchCard(d.keystoreChanges)}` : '';
     const input = d?.keystoreChanges
       ? `<h2>Input</h2><details><summary>Raw calldata · ${num((t.input.length - 2) / 2)} bytes</summary><div class="bytes">${t.input}</div></details>`
       : `<h2>Input</h2>${d ? `<div style="margin-bottom:8px">${callText(d)}</div>` : ''}<div class="bytes">${t.input}</div>`;
-    return `${head}${banner}${batch}${overview}${auths}${logs}${input}<h2>Raw</h2><details><summary>${num(t.rawSize)} bytes</summary><div class="bytes">${t.raw}</div></details>`;
+    return `${head}${banner}${batch}${overview}${sig}${auths}${logs}${input}<h2>Raw</h2><details><summary>${num(t.rawSize)} bytes</summary><div class="bytes">${t.raw}</div></details>`;
   }
 
   const pq = t.signatures.find((s) => s.algorithm);
@@ -360,8 +420,11 @@ async function tx(hash) {
 
   const checks = `<div class="checks">
     ${check(t.receiptStatus === 1, 'Included & succeeded', `block #${t.blockNumber}, ${t.frames.filter((f) => f.receipt?.status === 1).length}/${t.frames.length} frames succeeded`)}
-    ${pq ? check(pq.verifies, `${esc(pq.algorithm)} signature valid`, `verified independently with ${esc(pq.verifier)} over the sig hash we recompute from raw bytes`) : ''}
-    ${pq ? check(!pq.tamperedVerifies, 'Rejects tampered hash', 'negative control: flipping 1 bit of the sig hash fails verification') : ''}
+    ${pq ? (pq.verifies === null
+      ? check(null, `${esc(pq.algorithm)} signature`, 'not verified: signed for the removed leanSPHINCS precompile (0x13), whose parameter set (32 B key, 7740 B signature) the current reference verifier does not cover')
+      : check(pq.verifies, `${esc(pq.algorithm)} signature valid`, `verified independently with ${esc(pq.verifier)} over the sig hash we recompute from raw bytes`)) : ''}
+    ${pq && pq.verifies !== null ? check(pq.tamperedVerifies === false, 'Rejects tampered hash', 'negative control: flipping 1 bit of the sig hash fails verification') : ''}
+    ${pq?.referenceVerifierCode ? check(pq.referenceVerifierCode.executableMatches, 'Reference verifier code matches', `the leanSPHINCS verifier deployed at ${short(pq.referenceVerifierCode.address, 4)} ${pq.referenceVerifierCode.exactMatch ? 'is byte for byte' : 'has the same code (metadata hash aside) as'} the lean-sphincs reference runtime bundled here`) : ''}
     ${pq && pq.format === 'keystore' ? keystoreChecks(pq) : ''}
     ${pq && pq.format !== 'keystore' && pq.delegation ? check(Boolean(pq.delegation.delegateLabel), 'Public key ↔ sender', pq.delegation.kind === 'setcodefrom' ? `EOA adopted the code of ${pq.delegation.delegateLabel ?? short(pq.delegation.delegate, 4)} via SETCODEFROM (EIP-8298), which checks the key against its registered hash` : `EIP-7702 EOA delegated to ${pq.delegation.delegateLabel ?? short(pq.delegation.delegate, 4)}, which checks the key against its registered hash`) : ''}
     ${pq && pq.format !== 'keystore' && !pq.delegation ? check(pq.derivedAddressMatchesSender, 'Public key ↔ sender', `CREATE2 (salt = keccak256(algorithm ‖ keccak256(pk))) with init code read from the on-chain factory = ${short(pq.derivedAddress, 4)}`) : ''}
@@ -392,29 +455,31 @@ async function tx(hash) {
   }).join('')}</div>`;
 
   const sigs = t.signatures.map((s) => `<div class="card">
-    <div class="frame-head"><span class="idx">SIGNATURE ${s.index}</span><span class="pill t6">${s.schemeName}</span>${s.algorithm ? `<span class="pill ok">${s.algorithm}</span>` : ''}<span class="muted">${num(s.size)} bytes · signer ${s.signer === '0x' ? 'empty' : s.signer} · msg ${s.messageIsSigHash ? 'empty → canonical sig hash' : s.message}</span></div>
+    <div class="frame-head"><span class="idx">SIGNATURE ${s.index}</span><span class="pill t6">${s.schemeName}</span>${s.algorithm ? `<span class="pill ${s.legacyParameters ? 'skip' : 'ok'}">${esc(s.algorithm)}</span>` : ''}<span class="muted">${num(s.size)} bytes · signer ${s.signer === '0x' ? 'empty' : s.signer} · msg ${s.messageIsSigHash ? 'empty → canonical sig hash' : s.message}</span></div>
     ${s.format === 'keystore' ? `
       <div class="sigmap"><div style="flex:200;background:var(--warn)">authenticator · 20 B</div><div style="flex:${Math.max(s.publicKeySize, 260)};background:var(--accent2)">public key · ${num(s.publicKeySize)} B</div><div style="flex:${s.signatureSize};background:var(--accent)">signature · ${num(s.signatureSize)} B</div></div>
       <div class="kv">
-        <div class="k">Signed message</div><div class="v mono">${t.sigHash} <span class="muted">(keccak256 of the tx with empty-msg signature bytes elided)</span></div>
-        <div class="k">Authenticator</div><div class="v">${addr(s.authenticator, s.authenticatorLabel)} <span class="muted">EIP-8130 authenticator → ${esc(s.algorithm)} precompile 0x${parseInt(s.precompile, 16).toString(16)}</span></div>
+        ${signedMessageRow(t, s)}
+        <div class="k">Authenticator</div><div class="v">${addr(s.authenticator, s.authenticatorLabel)} <span class="muted">EIP-8130 authenticator → ${onChainText(s)}</span></div>
         <div class="k">Actor ID</div><div class="v mono">${s.actorId} <span class="muted">keccak256(public key)</span></div>
         <div class="k">Keystore actor</div><div class="v">${s.actor.live ? `<span class="pill ok">live</span> ${esc(s.actor.scopeName)}` : '<span class="pill bad">not an actor</span>'} ${s.actorAuthenticatorMatches ? '<span class="pill ok">authenticator matches</span>' : ''} <span class="muted">current state</span></div>
         <div class="k">Sender’s ECDSA actor</div><div class="v">${s.ecdsaActorLive ? '<span class="pill bad">still an admin</span> <span class="muted">(VERIFY refuses it, but it can sign Keystore changes)</span>' : '<span class="pill ok">none / revoked</span>'}</div>
         <div class="k">${s.delegation ? 'Account' : 'Derived account'}</div><div class="v">${s.delegation ? `${esc(s.delegation.kind === 'setcodefrom' ? 'Migrated EOA (SETCODEFROM)' : 'EIP-7702 EOA')} → ${addr(s.delegation.delegate, s.delegation.delegateLabel)}` : `${addr(s.derivedAddress)} ${s.derivedAddressMatchesSender ? '<span class="pill ok">= sender</span>' : '<span class="pill bad">≠ sender</span>'} <span class="muted">Keystore.createAccount, ERC-1167 proxy → ${esc(s.senderProxy?.implementationLabel ?? s.deployFrameCode?.implementationLabel ?? 'DeleGator')}</span>`}</div>
-        <div class="k">Local verification</div><div class="v">${s.verifies ? '<span class="pill ok">✓ valid</span>' : '<span class="pill bad">✕ invalid</span>'} <span class="muted">${esc(s.verifier)} · on-chain: validateFrame() → Keystore.authenticateActor → ${esc(s.authenticatorLabel ?? 'authenticator')}</span></div>
+        <div class="k">Local verification</div><div class="v">${verifyPill(s)} <span class="muted">${esc(s.verifier)} · on-chain: validateFrame() → Keystore.authenticateActor → ${esc(s.authenticatorLabel ?? 'authenticator')}</span></div>
+        ${referenceRow(s)}
       </div>
       <details><summary>Public key (${num(s.publicKeySize)} bytes)</summary><div class="bytes pk">${s.publicKey}</div></details>
       <details><summary>Signature (${num(s.signatureSize)} bytes)</summary><div class="bytes sig">${s.signature}</div></details>` : s.algorithm ? `
       <div class="sigmap"><div style="flex:${s.publicKeySize};background:var(--accent2)">public key · ${num(s.publicKeySize)} B</div><div style="flex:${s.signatureSize};background:var(--accent)">signature · ${num(s.signatureSize)} B</div></div>
       <div class="kv">
-        <div class="k">Signed message</div><div class="v mono">${t.sigHash} <span class="muted">(keccak256 of the tx with empty-msg signature bytes elided)</span></div>
+        ${signedMessageRow(t, s)}
         <div class="k">keccak256(public key)</div><div class="v mono">${s.keyHash}</div>
         ${s.delegation
           ? `<div class="k">Registered key</div><div class="v mono">${s.committedKeyHash ?? 'none'} ${s.committedKeyHashMatches ? '<span class="pill ok">= keccak256(pk)</span>' : '<span class="pill bad">≠ keccak256(pk)</span>'} <span class="muted">${esc(s.delegation.pqKeySource ?? 'pqKey()')} ${s.delegation.kind === 'setcodefrom' ? 'on the account (DeleGator code via SETCODEFROM)' : `via EIP-7702 delegate ${s.delegation.delegateLabel ?? s.delegation.delegate}`}</span></div>`
           : `<div class="k">Derived account</div><div class="v">${addr(s.derivedAddress)} ${s.derivedAddressMatchesSender ? '<span class="pill ok">= sender</span>' : '<span class="pill bad">≠ sender</span>'}</div>`}
         <div class="k">Registered algorithm</div><div class="v">${s.committedAlgorithmName ? esc(s.committedAlgorithmName) : 'none'} ${s.committedAlgorithmMatches ? '<span class="pill ok">= signature algorithm</span>' : '<span class="pill bad">≠ signature algorithm</span>'}</div>
-        <div class="k">Local verification</div><div class="v">${s.verifies ? '<span class="pill ok">✓ valid</span>' : '<span class="pill bad">✕ invalid</span>'} <span class="muted">${esc(s.verifier)} · on-chain: VERIFY frame → ${esc(s.algorithm)} precompile 0x${parseInt(s.precompile, 16).toString(16)}</span></div>
+        <div class="k">Local verification</div><div class="v">${verifyPill(s)} <span class="muted">${esc(s.verifier)} · on-chain: VERIFY frame → ${onChainText(s)}</span></div>
+        ${referenceRow(s)}
       </div>
       <details><summary>Public key (${num(s.publicKeySize)} bytes)</summary><div class="bytes pk">${s.publicKey}</div></details>
       <details><summary>Signature (${num(s.signatureSize)} bytes)</summary><div class="bytes sig">${s.signature}</div></details>` : ''}
