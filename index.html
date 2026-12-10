@@ -75,7 +75,7 @@
   .bytes { font: 11.5px/1.55 var(--mono); color: #b6bdd0; background: #0a0c11; border: 1px solid var(--line); border-radius: 10px; padding: 12px; max-height: 160px; overflow: auto; word-break: break-all; }
   .bytes.pk { border-left: 3px solid var(--accent2); } .bytes.sig { border-left: 3px solid var(--accent); }
   .sigmap { display: flex; height: 26px; border-radius: 8px; overflow: hidden; margin: 8px 0 14px; font: 600 11px var(--mono); }
-  .sigmap div { display: grid; place-items: center; color: #0b0d12; }
+  .sigmap div { display: grid; place-items: center; color: #0b0d12; min-width: 120px; white-space: nowrap; padding: 0 6px; }
   details summary { cursor: pointer; color: var(--muted); margin: 8px 0; }
   .muted { color: var(--muted); }
   .hero-ok { display: inline-flex; align-items: center; gap: 8px; }
@@ -109,17 +109,29 @@ const statusPill = (s) => s === 1 ? '<span class="pill ok">✓ Success</span>' :
 const ecdsaPill = '<span class="pill bad" title="The account holds regular code (EIP-8298 SETCODEFROM) or a legacy EIP-7851 0xef0101 prefix: ECDSA-signed txs and 7702 authorizations from it are invalid">🔒 ECDSA disabled</span>';
 const SETCODEFROM_TEXT = 'ECDSA disabled — adopted DeleGator code via SETCODEFROM (EIP-8298)';
 const disableText = (g) => g?.kind === 'setcodefrom' ? SETCODEFROM_TEXT : 'ECDSA disabled — EIP-7851 0xef0101 delegation indicator (legacy)';
-const callText = (d) => d ? `<span class="pill tx">${esc(d.signature)}</span>${d.args.length ? ` <span class="mono muted">${d.args.map(esc).join(', ')}</span>` : ''}` : '';
-const logsHtml = (logs) => logs.map((l) => `<div>${l.event ? `<span class="pill ${l.event === 'ECDSADisabled()' ? 'bad' : 'ok'}">${esc(l.event)}</span>` : `<span class="muted">${short(l.topics[0] ?? 'anonymous')}</span>`} <span class="muted">from</span> ${addr(l.address)}${l.topics.length > 1 ? ` <span class="mono muted">${l.topics.slice(1).map(esc).join(', ')}</span>` : ''}</div>`).join('');
+const callText = (d) => d ? `<span class="pill tx">${esc(d.signature.replace(/\(.+\)$/, '(…)'))}</span>${d.args.length ? `<div class="mono muted" style="margin:4px 0 0 12px">${d.args.map(esc).join('<br/>')}</div>` : ''}` : '';
+const logsHtml = (logs) => logs.map((l) => `<div style="margin-bottom:4px">${l.event ? `<span class="pill ${l.event === 'ECDSADisabled()' || l.event.startsWith('ActorRevoked') ? 'bad' : 'ok'}">${esc(l.event.replace(/\(.+\)$/, ''))}</span>` : `<span class="muted">${short(l.topics[0] ?? 'anonymous')}</span>`} <span class="muted">from</span> ${addr(l.address, l.address === KEYSTORE ? 'Keystore' : null)}${l.args ? `<div class="mono muted" style="margin-left:12px">${l.args.map(esc).join('<br/>')}</div>` : l.topics.length > 1 ? ` <span class="mono muted">${l.topics.slice(1).map(esc).join(', ')}</span>` : ''}</div>`).join('');
+const KEYSTORE = '0x813012bd8d971928475235bbac6f0488c4a100ac';
+const keyPill = '<span class="pill t6">🔑 Keystore</span>';
 function ecdsaBanner(e, from) {
   if (e.disabledInTx) {
     const how = e.senderNow?.kind === 'eip7851'
       ? 'EIP-7851 SETSELFDELEGATE rewrote its delegation indicator to <span class="mono">0xef0101‖delegate</span> (legacy).'
-      : 'The PQ ECDSA migrator registered its post-quantum key and used EIP-8298 SETCODEFROM to adopt the DeleGator’s full code, replacing the <span class="mono">0xef0100</span> delegation indicator with regular code.';
-    return `<div class="card" style="margin-top:14px;border-color:#7f1d1d">${ecdsaPill} <b>This transaction permanently disabled the ECDSA key of ${addr(from)}</b><div class="muted" style="margin-top:6px">${how} The protocol adds nothing to the receipt; the signals are the account code and the <span class="mono">ECDSADisabled()</span> event. From now on the node rejects ECDSA-signed txs from this account (they never reach a block), skips its 7702 authorizations, and it can only send post-quantum frame transactions.</div></div>`;
+      : 'Both layers in one transaction: the PQ ECDSA migrator forwarded an ECDSA-signed change batch to the EIP-8130 Keystore that authorizes the post-quantum key and <b>revokes the account’s ECDSA actor</b> (Keystore layer), then used EIP-8298 SETCODEFROM to adopt the DeleGator’s full code, replacing the <span class="mono">0xef0100</span> delegation indicator with regular code (protocol layer).';
+    return `<div class="card" style="margin-top:14px;border-color:#7f1d1d">${ecdsaPill} <b>This transaction permanently disabled the ECDSA key of ${addr(from)}</b><div class="muted" style="margin-top:6px">${how} The signals are the account code, the Keystore’s <span class="mono">ActorRevoked</span> event and the <span class="mono">ECDSADisabled()</span> event. From now on the node rejects ECDSA-signed txs from this account (they never reach a block), skips its 7702 authorizations, and it can only send post-quantum frame transactions.</div></div>`;
   }
   if (e.senderNow?.ecdsaDisabled) return `<div class="card" style="margin-top:14px">${ecdsaPill} <span class="muted">The sender has since disabled its ECDSA key (current state): ${disableText(e.senderNow)}.</span></div>`;
   return '';
+}
+function keystoreBanner(k, t) {
+  if (!k || t.ecdsa.disabledInTx) return '';
+  const created = k.created.length ? `Created ${k.created.map((c) => addr(c.account)).join(', ')} with <span class="mono">Keystore.createAccount</span>. ` : '';
+  const added = k.authorized.map((a) => `${esc(a.algorithmName)} key ${short(a.actorId)} → ${addr(a.account)}`).join(', ');
+  const revoked = k.revoked.map((r) => `${r.isSelf ? 'the ECDSA actor of ' : `${short(r.actorId)} of `}${addr(r.account)}`).join(', ');
+  const upgrade = t.type !== 6 && k.authorized.length && !k.created.length && !k.revoked.length
+    ? '<div class="muted" style="margin-top:6px">Upgrade without disabling ECDSA: the EOA delegates to the DeleGator (EIP-7702) and its ECDSA-signed batch adds the post-quantum key as a second admin actor. ECDSA stays an admin actor in the Keystore and still controls the account at the protocol level; frame transactions are validated with the post-quantum key.</div>'
+    : '';
+  return `<div class="card" style="margin-top:14px">${keyPill} <b>Keystore changes</b><div style="margin-top:6px">${created}${added ? `Authorized ${added}. ` : ''}${revoked ? `Revoked ${revoked}.` : ''}</div>${upgrade}</div>`;
 }
 const copy = (v) => `<button onclick="navigator.clipboard.writeText('${v}');this.textContent='copied'" style="margin-left:6px;background:none;border:1px solid var(--line);color:var(--muted);border-radius:6px;font-size:11px;cursor:pointer;padding:1px 6px">copy</button>`;
 
@@ -173,19 +185,30 @@ async function address(a) {
   const d = await api(`address/${a}`);
   const g = d.delegation;
   const f = d.factoryAccount;
-  const kind = d.isPQAccount || f ? '<span class="pill t6">◆ Post-quantum account</span>' : g ? `<span class="pill tx">${g.kind === 'setcodefrom' ? 'Migrated EOA' : 'EIP-7702 account'}</span>` : d.codeSize ? '<span class="pill tx">Contract</span>' : '<span class="pill tx">Account</span>';
+  const k = d.keystore;
+  const p = d.proxy;
+  const kind = d.isPQAccount || f || k?.pqActors ? '<span class="pill t6">◆ Post-quantum account</span>' : g ? `<span class="pill tx">${g.kind === 'setcodefrom' ? 'Migrated EOA' : 'EIP-7702 account'}</span>` : d.codeSize ? '<span class="pill tx">Contract</span>' : '<span class="pill tx">Account</span>';
+  const origin = k?.created ? `<span class="pill tx">Keystore-created</span>` : g ? `<span class="pill tx">${g.kind === 'setcodefrom' ? 'Migrated EOA (SETCODEFROM)' : 'EIP-7702 EOA'}</span>` : '';
+  const actorRow = (x) => `<tr><td>${x.live ? '<span class="pill ok">live</span>' : '<span class="pill bad">revoked</span>'}</td><td><b>${esc(x.label)}</b><div class="mono muted" title="${x.actorId}">${short(x.actorId, 8)}</div></td><td>${x.authenticator ? addr(x.authenticator, x.authenticatorLabel) : '<span class="muted">—</span>'}</td><td>${x.scopeName ? esc(x.scopeName) : '<span class="muted">—</span>'}</td><td>${x.authorizedIn ? txLink(x.authorizedIn.hash, 5) : x.isSelf ? '<span class="muted">implicit (EOA key)</span>' : '<span class="muted">—</span>'}</td><td>${x.revokedIn ? txLink(x.revokedIn.hash, 5) : '<span class="muted">—</span>'}</td></tr>`;
+  const keystore = k ? `<h2>EIP-8130 Keystore actors</h2><div class="card" style="padding:4px 8px">
+      <div class="muted" style="padding:10px">Keys live in the canonical ${addr(KEYSTORE, 'Keystore')}, not in the account. Frame transactions are validated by <span class="mono">validateFrame()</span> → <span class="mono">Keystore.authenticateActor</span>, ERC-1271 by <span class="mono">isValidSignature</span> → <span class="mono">Keystore.validateSignature</span>. Admin actors (scope 0) can sign Keystore change batches. ${k.created ? `Created by ${txLink(k.created.hash, 5)} (block ${blockLink(k.created.blockNumber)}).` : ''}${k.locked ? ' <span class="pill bad">locked</span>' : ''}</div>
+      <table><thead><tr><th>Status</th><th>Actor</th><th>Authenticator</th><th>Scope</th><th>Authorized in</th><th>Revoked in</th></tr></thead><tbody>${k.actors.map(actorRow).join('')}</tbody></table>
+    </div>` : '';
+  const proxy = p ? `<h2>Account code</h2><div class="card kv">
+      <div class="k">ERC-1167 proxy to</div><div class="v">${addr(p.implementation, p.implementationLabel)} <span class="muted">validates exactly like an upgraded EOA</span></div>
+    </div>` : '';
   const delegation = g ? `<h2>${g.kind === 'setcodefrom' ? 'DeleGator code (EIP-8298 SETCODEFROM)' : 'EIP-7702 delegation'}</h2><div class="card kv">
       <div class="k">${g.kind === 'setcodefrom' ? 'Code from' : 'Delegate'}</div><div class="v">${addr(g.delegate, g.delegateLabel)}</div>
       <div class="k">Code</div><div class="v mono">${g.kind === 'setcodefrom' ? `<span class="muted">identical to the DeleGator’s full code (${num(d.codeSize)} B), not a delegation indicator</span>` : `${g.prefix} <span class="muted">${g.ecdsaDisabled ? '(EIP-7851 ECDSA-disabled, legacy)' : '(EIP-7702)'}</span>`}</div>
-      <div class="k">PQ algorithm</div><div class="v">${g.pqAlgorithmName ? `<span class="pill ok">${esc(g.pqAlgorithmName)}</span> <span class="muted">id ${g.pqAlgorithm}</span>` : '<span class="muted">none registered</span>'}</div>
-      <div class="k">Post-quantum key</div><div class="v mono">${g.pqKeyHash ? `${g.pqKeyHash} <span class="muted">keccak256(public key), ${esc(g.pqKeySource)}</span>` : '<span class="muted">none registered</span>'}</div>
-      <div class="k">ECDSA key</div><div class="v">${g.ecdsaDisabled ? `${ecdsaPill} ${disableText(g)}${g.disabledAt ? ` <span class="muted">in</span> ${txLink(g.disabledAt.hash)} <span class="muted">block</span> ${blockLink(g.disabledAt.blockNumber)}` : ''}<div class="muted" style="margin-top:4px">ECDSA-signed transactions from this account are rejected by the node, so they never appear here. Its 7702 authorizations are skipped.</div>` : '<span class="pill ok">active</span> <span class="muted">the original key can still sign transactions</span>'}</div>
+      ${g.pqKeyHash ? `<div class="k">PQ key (legacy)</div><div class="v mono"><span class="pill ok">${esc(g.pqAlgorithmName)}</span> ${g.pqKeyHash} <span class="muted">keccak256(public key), ${esc(g.pqKeySource)}</span></div>` : ''}
+      <div class="k">ECDSA (protocol)</div><div class="v">${g.ecdsaDisabled ? `${ecdsaPill} ${disableText(g)}${g.disabledAt ? ` <span class="muted">in</span> ${txLink(g.disabledAt.hash)} <span class="muted">block</span> ${blockLink(g.disabledAt.blockNumber)}` : ''}<div class="muted" style="margin-top:4px">ECDSA-signed transactions from this account are rejected by the node, so they never appear here. Its 7702 authorizations are skipped.</div>` : '<span class="pill bad">active</span> <span class="muted">the original key can still sign transactions and new 7702 authorizations</span>'}</div>
+      ${k ? `<div class="k">ECDSA (Keystore)</div><div class="v">${k.ecdsaActorLive ? '<span class="pill bad">admin actor</span> <span class="muted">can still sign Keystore changes and ERC-1271 signatures</span>' : '<span class="pill ok">revoked</span>'}</div>` : ''}
     </div>` : '';
-  const factory = f ? `<h2>Factory account key</h2><div class="card kv">
+  const factory = f ? `<h2>Factory account key (legacy)</h2><div class="card kv">
       <div class="k">PQ algorithm</div><div class="v"><span class="pill ok">${esc(f.algorithmName)}</span> <span class="muted">id ${f.algorithm}</span></div>
       <div class="k">Post-quantum key</div><div class="v mono">${f.keyHash} <span class="muted">keccak256(public key), stored in the account code</span></div>
     </div>` : '';
-  return `<h1>${kind} ${esc(d.label ?? 'Address')} ${g?.ecdsaDisabled ? ecdsaPill : ''}</h1>
+  return `<h1>${kind} ${origin} ${esc(d.label ?? 'Address')} ${g?.ecdsaDisabled ? ecdsaPill : ''}</h1>
     <div class="sub">${d.address}${copy(d.address)}</div>
     <div class="grid stats" style="margin-top:18px">
       <div class="card stat"><div class="k">Balance</div><div class="v" title="${eth(d.balance)} ETH">${(+eth(d.balance)).toLocaleString(undefined, { maximumFractionDigits: 6 })} <small class="muted">ETH</small></div></div>
@@ -193,9 +216,20 @@ async function address(a) {
       <div class="card stat"><div class="k">Code</div><div class="v">${d.codeSize ? `${num(d.codeSize)} B` : 'none'}</div></div>
       <div class="card stat"><div class="k">Transactions</div><div class="v">${d.txs.length}</div></div>
     </div>
-    ${delegation}${factory}
+    ${delegation}${proxy}${keystore}${factory}
     <h2>Transactions</h2><div class="card" style="padding:4px 8px">${txTable(d.txs)}</div>
     ${d.codeSize ? `<h2>Runtime code</h2><div class="bytes">${d.code}</div>` : ''}`;
+}
+
+function keystoreChecks(s) {
+  const a = s.actor;
+  return [
+    s.delegation
+      ? check(Boolean(s.delegation.delegateLabel), 'Account runs the DeleGator', s.delegation.kind === 'setcodefrom' ? `EOA adopted the code of ${esc(s.delegation.delegateLabel ?? short(s.delegation.delegate, 4))} via SETCODEFROM (EIP-8298); validateFrame() asks the Keystore to authenticate the key` : `EIP-7702 EOA delegated to ${esc(s.delegation.delegateLabel ?? short(s.delegation.delegate, 4))}; validateFrame() asks the Keystore to authenticate the key`)
+      : check(s.derivedAddressMatchesSender, 'Public key ↔ sender', `Keystore createAccount CREATE2 (salt = keccak256(userSalt ‖ keccak256(keccak256(keccak256(pk) ‖ authenticator ‖ scope))), ERC-1167 proxy → DeleGator) = ${short(s.derivedAddress, 4)}`),
+    check(s.actorAuthenticatorMatches, 'Key is a Keystore actor', a.live ? `getActorConfig(sender, keccak256(pk)) → ${esc(a.authenticatorLabel ?? a.authenticator)}, scope ${esc(a.scopeName)} (current state)` : 'keccak256(pk) is not a live actor of the sender (current state)'),
+    s.deployFrameBindsKey !== null ? check(s.deployFrameBindsKey, 'Deploy frame binds key', 'createAccount’s only initial actor is keccak256(pk) with the signature’s authenticator') : '',
+  ].join('');
 }
 
 function check(pass, title, detail) {
@@ -216,7 +250,7 @@ async function tx(hash) {
       ${t.maxFeePerGas != null ? `<div class="k">Max fee / priority</div><div class="v mono">${gwei(t.maxFeePerGas)} / ${gwei(t.maxPriorityFeePerGas)}</div>` : ''}
       <div class="k">Raw size</div><div class="v mono">${num(t.rawSize)} bytes</div>
     </div>`;
-  const banner = ecdsaBanner(t.ecdsa, t.from);
+  const banner = ecdsaBanner(t.ecdsa, t.from) + keystoreBanner(t.keystoreChanges, t);
   if (t.type !== 6) {
     const auths = t.authorizations.length ? `<h2>Authorization list (EIP-7702)</h2><div class="card" style="padding:4px 8px"><table><thead><tr><th>#</th><th>Delegate</th><th>Chain</th><th>Nonce</th></tr></thead><tbody>${t.authorizations.map((a, i) => `<tr><td>${i}</td><td>${addr(a.address, a.addressLabel)}</td><td>${a.chainId || 'any'}</td><td>${a.nonce}</td></tr>`).join('')}</tbody></table></div>` : '';
     const logs = t.logs.length ? `<h2>Logs (${t.logs.length})</h2><div class="card">${logsHtml(t.logs)}</div>` : '';
@@ -230,10 +264,11 @@ async function tx(hash) {
     ${check(t.receiptStatus === 1, 'Included & succeeded', `block #${t.blockNumber}, ${t.frames.filter((f) => f.receipt?.status === 1).length}/${t.frames.length} frames succeeded`)}
     ${pq ? check(pq.verifies, `${esc(pq.algorithm)} signature valid`, `verified independently with ${esc(pq.verifier)} over the sig hash we recompute from raw bytes`) : ''}
     ${pq ? check(!pq.tamperedVerifies, 'Rejects tampered hash', 'negative control: flipping 1 bit of the sig hash fails verification') : ''}
-    ${pq && pq.delegation ? check(Boolean(pq.delegation.delegateLabel), 'Public key ↔ sender', pq.delegation.kind === 'setcodefrom' ? `EOA adopted the code of ${pq.delegation.delegateLabel ?? short(pq.delegation.delegate, 4)} via SETCODEFROM (EIP-8298), which checks the key against its registered hash` : `EIP-7702 EOA delegated to ${pq.delegation.delegateLabel ?? short(pq.delegation.delegate, 4)}, which checks the key against its registered hash`) : ''}
-    ${pq && !pq.delegation ? check(pq.derivedAddressMatchesSender, 'Public key ↔ sender', `CREATE2 (salt = keccak256(algorithm ‖ keccak256(pk))) with init code read from the on-chain factory = ${short(pq.derivedAddress, 4)}`) : ''}
-    ${pq ? check(pq.committedKeyHashMatches && pq.committedAlgorithmMatches, 'Key committed on-chain', pq.delegation ? `keccak256(pk) and algorithm ${pq.algorithmId} equal pqKey() registered on the sender (current state)` : 'keccak256(pk) and algorithm equal those stored in the account’s deployed code') : ''}
-    ${pq && pq.deployFrameKeyHashMatches !== null ? check(pq.deployFrameKeyHashMatches, 'Deploy frame binds key', 'factory deploy frame data = algorithm (32 B) ‖ keccak256(pk)') : ''}
+    ${pq && pq.format === 'keystore' ? keystoreChecks(pq) : ''}
+    ${pq && pq.format !== 'keystore' && pq.delegation ? check(Boolean(pq.delegation.delegateLabel), 'Public key ↔ sender', pq.delegation.kind === 'setcodefrom' ? `EOA adopted the code of ${pq.delegation.delegateLabel ?? short(pq.delegation.delegate, 4)} via SETCODEFROM (EIP-8298), which checks the key against its registered hash` : `EIP-7702 EOA delegated to ${pq.delegation.delegateLabel ?? short(pq.delegation.delegate, 4)}, which checks the key against its registered hash`) : ''}
+    ${pq && pq.format !== 'keystore' && !pq.delegation ? check(pq.derivedAddressMatchesSender, 'Public key ↔ sender', `CREATE2 (salt = keccak256(algorithm ‖ keccak256(pk))) with init code read from the on-chain factory = ${short(pq.derivedAddress, 4)}`) : ''}
+    ${pq && pq.format !== 'keystore' ? check(pq.committedKeyHashMatches && pq.committedAlgorithmMatches, 'Key committed on-chain', pq.delegation ? `keccak256(pk) and algorithm ${pq.algorithmId} equal pqKey() registered on the sender (current state)` : 'keccak256(pk) and algorithm equal those stored in the account’s deployed code') : ''}
+    ${pq && pq.format !== 'keystore' && pq.deployFrameKeyHashMatches !== null ? check(pq.deployFrameKeyHashMatches, 'Deploy frame binds key', 'factory deploy frame data = algorithm (32 B) ‖ keccak256(pk)') : ''}
     ${check(t.checks.reencodeMatchesRaw, 'Decoding is lossless', 'independent RLP decoder: re-encoding equals the raw bytes from the node')}
     ${check(t.checks.hashMatches, 'Tx hash recomputed', 'keccak256(raw) equals the node’s tx hash')}
     ${check(t.checks.nodeAgrees, 'Node agrees', 'our decoding of the raw bytes matches the node’s JSON fields')}
@@ -257,7 +292,19 @@ async function tx(hash) {
 
   const sigs = t.signatures.map((s) => `<div class="card">
     <div class="frame-head"><span class="idx">SIGNATURE ${s.index}</span><span class="pill t6">${s.schemeName}</span>${s.algorithm ? `<span class="pill ok">${s.algorithm}</span>` : ''}<span class="muted">${num(s.size)} bytes · signer ${s.signer === '0x' ? 'empty' : s.signer} · msg ${s.messageIsSigHash ? 'empty → canonical sig hash' : s.message}</span></div>
-    ${s.algorithm ? `
+    ${s.format === 'keystore' ? `
+      <div class="sigmap"><div style="flex:200;background:var(--warn)">authenticator · 20 B</div><div style="flex:${Math.max(s.publicKeySize, 260)};background:var(--accent2)">public key · ${num(s.publicKeySize)} B</div><div style="flex:${s.signatureSize};background:var(--accent)">signature · ${num(s.signatureSize)} B</div></div>
+      <div class="kv">
+        <div class="k">Signed message</div><div class="v mono">${t.sigHash} <span class="muted">(keccak256 of the tx with empty-msg signature bytes elided)</span></div>
+        <div class="k">Authenticator</div><div class="v">${addr(s.authenticator, s.authenticatorLabel)} <span class="muted">EIP-8130 authenticator → ${esc(s.algorithm)} precompile 0x${parseInt(s.precompile, 16).toString(16)}</span></div>
+        <div class="k">Actor ID</div><div class="v mono">${s.actorId} <span class="muted">keccak256(public key)</span></div>
+        <div class="k">Keystore actor</div><div class="v">${s.actor.live ? `<span class="pill ok">live</span> ${esc(s.actor.scopeName)}` : '<span class="pill bad">not an actor</span>'} ${s.actorAuthenticatorMatches ? '<span class="pill ok">authenticator matches</span>' : ''} <span class="muted">current state</span></div>
+        <div class="k">Sender’s ECDSA actor</div><div class="v">${s.ecdsaActorLive ? '<span class="pill bad">still an admin</span> <span class="muted">(VERIFY refuses it, but it can sign Keystore changes)</span>' : '<span class="pill ok">none / revoked</span>'}</div>
+        <div class="k">${s.delegation ? 'Account' : 'Derived account'}</div><div class="v">${s.delegation ? `${esc(s.delegation.kind === 'setcodefrom' ? 'Migrated EOA (SETCODEFROM)' : 'EIP-7702 EOA')} → ${addr(s.delegation.delegate, s.delegation.delegateLabel)}` : `${addr(s.derivedAddress)} ${s.derivedAddressMatchesSender ? '<span class="pill ok">= sender</span>' : '<span class="pill bad">≠ sender</span>'} <span class="muted">Keystore.createAccount, ERC-1167 proxy → ${esc(s.senderProxy?.implementationLabel ?? s.deployFrameCode?.implementationLabel ?? 'DeleGator')}</span>`}</div>
+        <div class="k">Local verification</div><div class="v">${s.verifies ? '<span class="pill ok">✓ valid</span>' : '<span class="pill bad">✕ invalid</span>'} <span class="muted">${esc(s.verifier)} · on-chain: validateFrame() → Keystore.authenticateActor → ${esc(s.authenticatorLabel ?? 'authenticator')}</span></div>
+      </div>
+      <details><summary>Public key (${num(s.publicKeySize)} bytes)</summary><div class="bytes pk">${s.publicKey}</div></details>
+      <details><summary>Signature (${num(s.signatureSize)} bytes)</summary><div class="bytes sig">${s.signature}</div></details>` : s.algorithm ? `
       <div class="sigmap"><div style="flex:${s.publicKeySize};background:var(--accent2)">public key · ${num(s.publicKeySize)} B</div><div style="flex:${s.signatureSize};background:var(--accent)">signature · ${num(s.signatureSize)} B</div></div>
       <div class="kv">
         <div class="k">Signed message</div><div class="v mono">${t.sigHash} <span class="muted">(keccak256 of the tx with empty-msg signature bytes elided)</span></div>
