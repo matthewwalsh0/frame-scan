@@ -14,6 +14,7 @@ import { join } from 'node:path';
 import { decodeFrameTx, fromHex, hex, MODES, reencode, SCHEMES, sigHash, txHash } from './lib/frame-tx.mjs';
 import * as rlp from './lib/rlp.mjs';
 
+const HOST = process.env.HOST ?? '127.0.0.1';
 const PORT = Number(process.env.PORT ?? 8780);
 // Canonical EIP-8130 Keystore: holds every account's actors (keys) and authenticates them.
 const KEYSTORE = (process.env.KEYSTORE ?? '0x813012Bd8D971928475235BBac6F0488c4A100AC').toLowerCase();
@@ -184,7 +185,7 @@ createServer(async (req, res) => {
     res.writeHead(500, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ error: String(error?.message ?? error) }));
   }
-}).listen(PORT, '127.0.0.1', () => console.log(`Frame Scan on http://127.0.0.1:${PORT} (rpc ${RPC})`));
+}).listen(PORT, HOST, () => console.log(`Frame Scan on http://${HOST}:${PORT} (rpc ${RPC})`));
 
 async function handle(route, arg) {
   switch (route) {

@@ -24,6 +24,7 @@ Then open http://127.0.0.1:8780.
 |---|---|---|
 | `RPC` | `http://127.0.0.1:8545` | JSON-RPC URL of the node |
 | `PORT` | `8780` | Port of the explorer |
+| `HOST` | `127.0.0.1` | Address to listen on, e.g. `0.0.0.0` in a container |
 | `KEYSTORE` | `0x813012Bd8D971928475235BBac6F0488c4A100AC` | EIP-8130 Keystore |
 | `PQ_DELEGATOR` | `0xF270A40e88cc774D18eCFce416621E37c4cBfB1D` | PQ EIP-7702 DeleGator |
 
