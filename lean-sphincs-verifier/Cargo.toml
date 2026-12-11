@@ -1,0 +1,19 @@
+[package]
+name = "lean-sphincs-verifier"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Verify-only WebAssembly build of the leanSPHINCS reference implementation at the commit EIP-8141 pins"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# EIP-8141: the lean_sphincs crate of leanEthereum/leanVM at this commit is the leanSPHINCS verifier (0x81a3).
+lean_sphincs = { git = "https://github.com/leanEthereum/leanVM.git", rev = "f26be5b12a353776deca4bd44c5834c9bc773691", default-features = false }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"

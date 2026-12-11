@@ -1,8 +1,9 @@
 // Frame Scan: a standalone local block explorer with EIP-8141 (type 0x06) support.
-// Decodes frame transactions from the node's raw bytes with its own RLP/EIP-8141
-// codec and verifies ML-DSA-44, leanSPHINCS, SLH-DSA and ECDSA signatures independently. Shares no code with the wallet.
+// Decodes frame transactions from the node's raw bytes with its own RLP/EIP-8141 codec and checks the claims of their
+// PROOF frames (secp256k1, P-256, ML-DSA-44, SLH-DSA) independently. Shares no code with the wallet.
 //
 // Usage: npm start   → http://127.0.0.1:8780   (env: RPC, PORT, KEYSTORE, PQ_DELEGATOR)
+import { p256 } from '@noble/curves/nist.js';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import { ml_dsa44 } from '@noble/post-quantum/ml-dsa.js';
@@ -11,18 +12,18 @@ import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 
-import { decodeFrameTx, fromHex, hex, MODES, reencode, SCHEMES, sigHash, txHash } from './lib/frame-tx.mjs';
+import { decodeFrameTx, fromHex, hex, MODE_PROOF, MODES, reencode, sigHash, txHash, witnessHash } from './lib/frame-tx.mjs';
 import * as rlp from './lib/rlp.mjs';
 
 const HOST = process.env.HOST ?? '127.0.0.1';
 const PORT = Number(process.env.PORT ?? 8780);
 // Canonical EIP-8130 Keystore: holds every account's actors (keys) and authenticates them.
 const KEYSTORE = (process.env.KEYSTORE ?? '0x813012Bd8D971928475235BBac6F0488c4A100AC').toLowerCase();
-const PQ_DELEGATOR = (process.env.PQ_DELEGATOR ?? '0xF270A40e88cc774D18eCFce416621E37c4cBfB1D').toLowerCase();
-// Earlier DeleGators, whose code accounts that disabled ECDSA may have adopted.
-const LEGACY_PQ_DELEGATORS = ['0xcc3fb3758e089da2ce58080a427981bd4ff8d2c7', '0x45345e00ece66551c48fe9e965f4783f3dadc50a'];
-// Pre-Keystore account factory (accounts committing their key in their own code).
-const PQ_FACTORY = (process.env.PQ_FACTORY ?? '0x57Be249256bEC2F121007744fF64D139975f5E0c').toLowerCase();
+const PQ_DELEGATOR = (process.env.PQ_DELEGATOR ?? '0x9ca071A6329E67C7BA0477F47F887e920cD9D187').toLowerCase();
+const PQ_FRAME_VALIDATOR = '0x6fbd1943aa91981ce65930ab3f369ae0b036a656';
+const PQ_SET_SELF_DELEGATE = '0xcaa7a6664ce7d49e5ade634bd087d84fd6a878f8';
+const DELEGATION_MANAGER = '0x78e141fd52ed37ebb239a3f75d1c3b14b05d2724';
+const EXPIRY_VERIFIER = '0x81413f0cf12e9b6a49b1d0439e081c577d57ffff';
 // Keystore authenticator sentinel of secp256k1 (ECDSA) actors.
 const K1_AUTHENTICATOR = '0x0000000000000000000000000000000000000001';
 // ERC-1167 minimal proxy runtime, used as the code of Keystore-created PQ accounts.
@@ -31,10 +32,11 @@ const PROXY_SUFFIX = '5af43d82803e903d91602b57fd5bf3';
 const RPC = process.env.RPC ?? 'http://127.0.0.1:8545';
 const SCAN_DEPTH = 20_000;
 
-// EIP-7702 delegation indicator, and the legacy EIP-7851 variant marking a permanently disabled ECDSA authority.
+// EIP-7702 delegation indicator, and the EIP-7851 variant marking a permanently disabled ECDSA authority.
 const DELEGATION_PREFIX = '0xef0100';
 const DELEGATION_PREFIX_ECDSA_DISABLED = '0xef0101';
 const SECP256K1_HALF_N = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
+const P256_HALF_N = p256.Point.CURVE().n >> 1n;
 // Signed fields of the typed transactions (all but y_parity, r, s).
 const TX_FIELDS = {
   1: 'chainId, nonce, gasPrice, gas, to, value, data, accessList',
@@ -42,81 +44,75 @@ const TX_FIELDS = {
   3: 'chainId, nonce, maxPriorityFeePerGas, maxFeePerGas, gas, to, value, data, accessList, maxFeePerBlobGas, blobVersionedHashes',
   4: 'chainId, nonce, maxPriorityFeePerGas, maxFeePerGas, gas, to, value, data, accessList, authorizationList',
 };
-const PQ_KEY_SELECTOR = selector('pqKey()');
-const PQ_KEY_HASH_SELECTOR = selector('pqKeyHash()');
+// Data of the protocol default code's set-delegate SENDER frame (EIP-7851): selector ‖ delegate ‖ 12 zero bytes.
+const SET_DELEGATE_SELECTOR = '0xca5eb5e1';
 
-// leanSPHINCS reference EVM verifier (github.com/ethereum/lean-sphincs, see the file header for provenance). We run our
-// own copy of its runtime code with an eth_call state override at a scratch address, so the result does not depend on
-// the code deployed on-chain; separately we report whether the deployed verifier's code is the same.
-const LEAN_SPHINCS_RUNTIME = `0x${readFileSync(join(import.meta.dirname, 'lib/lean-sphincs-verifier.hex'), 'utf8')
-  .split('\n')
-  .filter((l) => l.trim() && !l.startsWith('#'))
-  .join('')
-  .trim()}`.toLowerCase();
-const LEAN_SPHINCS_VERIFIER = '0x9dc12f1031768281e43d0f113b271aa8abf7394e';
-const LEAN_SPHINCS_VERIFY_SELECTOR = selector('verify(bytes32,bytes32,bytes32,bytes32,bytes)');
-const SCRATCH_VERIFIER = '0x00000000000000000000000000000000f5ca7c11';
-// Authenticator of the removed leanSPHINCS precompile (0x13) and its parameter set (32 B key, 7740 B signature).
-const LEGACY_LEAN_SPHINCS = {
-  authenticator: '0x345aaf9d8b1c9b747865b12c33ae7f011039e5db',
-  name: 'leanSPHINCS (legacy parameter set)',
-  precompile: '0x0000000000000000000000000000000000000013',
-  publicKeySize: 32,
-  signatureSize: 7740,
-};
-
-// Post-quantum algorithms: legacy on-chain IDs (pqKey() / factory account code) and EIP-8130 authenticators.
-export const PQ_ALGORITHMS = {
-  1: {
-    authenticator: '0x644fad4b11768342cda03a9ae42cef49e3a4bd5f',
-    name: 'ML-DSA-44 (FIPS 204)',
-    precompile: '0x0000000000000000000000000000000000000012',
-    publicKeySize: 1312,
-    signatureSize: 2420,
-    verify: (signature, message, publicKey) => ml_dsa44.verify(signature, message, publicKey),
-    verifier: '@noble/post-quantum',
+// EIP-8141 protocol verifiers: a PROOF frame targeting one proves the claim (verifier, key, msg) with its proof.
+// 0x81a4 and 0x81a5 are PoC additions, not part of EIP-8141.
+export const VERIFIERS = {
+  '0x00000000000000000000000000000000000081a1': {
+    gas: 3000,
+    keyText: 'signer address, left-padded',
+    layout: () => [['v', 1], ['r', 32], ['s', 32]],
+    name: 'secp256k1 (ECDSA)',
+    verify: verifySecp256k1Claim,
+    verifier: '@noble/curves secp256k1',
   },
-  2: {
-    authenticator: '0x918df38365496d7f930650869494edc5594771b7',
+  '0x00000000000000000000000000000000000081a2': {
+    gas: 6900,
+    keyText: 'keccak256(qx ‖ qy)[12:], left-padded',
+    layout: () => [['r', 32], ['s', 32], ['qx', 32], ['qy', 32]],
+    name: 'P-256',
+    verify: verifyP256Claim,
+    verifier: '@noble/curves p256',
+  },
+  '0x00000000000000000000000000000000000081a3': {
+    gas: 13200,
+    keyText: 'public key (PK.seed ‖ PK.root)',
+    layout: (n) => [['signature', n]],
     name: 'leanSPHINCS',
-    precompile: null,
-    publicKeySize: 36,
-    signatureSize: 5646,
-    verify: verifyLeanSphincs,
-    verifier: 'bundled lean-sphincs reference verifier (eth_call with state override)',
-    verifierContract: LEAN_SPHINCS_VERIFIER,
+    verify: verifyLeanSphincsClaim,
+    verifier: 'leanVM lean_sphincs at f26be5b1 (WebAssembly)',
   },
-  3: {
-    authenticator: '0x3e0829019e87dee11c77d4622bca9a9dccbae49c',
+  '0x00000000000000000000000000000000000081a4': {
+    gas: 4500,
+    keyText: 'keccak256(public key)',
+    layout: (n) => [['public key', 1312], ['signature', n - 1312]],
+    name: 'ML-DSA-44 (FIPS 204)',
+    poc: true,
+    verify: verifyMlDsaClaim,
+    verifier: '@noble/post-quantum',
+  },
+  '0x00000000000000000000000000000000000081a5': {
+    gas: 30000,
+    keyText: 'public key',
+    layout: (n) => [['signature', n]],
     name: 'SLH-DSA-SHA2-128s (FIPS 205)',
-    precompile: '0x0000000000000000000000000000000000000014',
-    publicKeySize: 32,
-    signatureSize: 7856,
-    verify: (signature, message, publicKey) => slh_dsa_sha2_128s.verify(signature, message, publicKey),
+    poc: true,
+    verify: (key, msg, proof) => proof.length === 7856 && slh_dsa_sha2_128s.verify(proof, msg, key),
     verifier: '@noble/post-quantum',
   },
 };
 
-// Known contract ABI fragments, matched by selector / topic computed locally. Legacy (pre-v0.4.0) entries kept.
+// EIP-8130 authenticators of PQ keys (PQClaimAuthenticator): each checks HASCLAIM(verifier, key, hash) for the 32-byte
+// claim key it is given and returns the actor ID, keccak256(key) or the key itself (ML-DSA, whose key is keccak256(pk)).
+const AUTHENTICATORS = {
+  '0xf891819cedf11cdeddaacb18651289e9a2e28739': { actorId: (key) => key, id: 1, verifier: '0x00000000000000000000000000000000000081a4' },
+  '0x5f18cfd4f8b334e606a4d537d91aa2631aa7ec0f': { actorId: (key) => hex(keccak_256(fromHex(key))), id: 2, verifier: '0x00000000000000000000000000000000000081a3' },
+  '0xc1b68904f30dfe493dc12ba660151eb08f7c833d': { actorId: (key) => hex(keccak_256(fromHex(key))), id: 3, verifier: '0x00000000000000000000000000000000000081a5' },
+};
+
+// Known contract ABI fragments, matched by selector / topic computed locally.
 const FUNCTIONS = Object.fromEntries(
   [
     'applySignedAccountChanges(address,(uint8,uint64,(uint8,bytes)[],bytes))',
     'createAccount(bytes32,bytes,(bytes32,address,uint16,bytes)[])',
     'authenticateActor(address,bytes32,bytes)',
-    'validateSignature(address,bytes32,bytes)',
+    'authenticate(bytes32,bytes)',
     'getActorConfig(address,bytes32)',
-    'registerPQKey(uint8,bytes,bytes)',
-    'registerPQKeyAndDisableECDSA(uint8,bytes,bytes)',
-    'getPQKeyRegistrationHash(uint8,bytes32)',
-    'registerPQKey(uint8,bytes32)',
-    'registerPQKeyAndDisableECDSA(uint8,bytes32)',
+    'registerAndDisableECDSA(bytes)',
     'validateFrame()',
-    'pqKey()',
     'isECDSADisabled()',
-    'registerPQKey(bytes32)',
-    'registerPQKeyAndDisableECDSA(bytes32)',
-    'disableECDSA()',
-    'pqKeyHash()',
   ].map((sig) => [selector(sig), sig]),
 );
 const EVENTS = Object.fromEntries(
@@ -124,11 +120,11 @@ const EVENTS = Object.fromEntries(
     'ActorAuthorized(address,bytes32,bytes)',
     'ActorRevoked(address,bytes32)',
     'AccountCreated(address,bytes32,bytes32)',
-    'PQKeyRegistered(uint8,bytes32)',
-    'PQKeyRegistered(bytes32)',
     'ECDSADisabled()',
   ].map((sig) => [topic(sig), sig]),
 );
+const VALIDATE_FRAME_SELECTOR = selector('validateFrame()');
+const APPLY_CHANGES_SELECTOR = selector('applySignedAccountChanges(address,(uint8,uint64,(uint8,bytes)[],bytes))');
 const ECDSA_DISABLED_TOPIC = topic('ECDSADisabled()');
 const ACTOR_AUTHORIZED_TOPIC = topic('ActorAuthorized(address,bytes32,bytes)');
 const ACTOR_REVOKED_TOPIC = topic('ActorRevoked(address,bytes32)');
@@ -140,34 +136,22 @@ const CHANNELS = ['Local', 'Multichain'];
 
 const KNOWN = {
   '0x0000000000000000000000000000000000000001': 'secp256k1 (ECDSA) authenticator',
-  '0x0000000000000000000000000000000000000012': 'ML-DSA-44 precompile',
-  '0x0000000000000000000000000000000000000013': 'leanSPHINCS precompile (removed)',
-  '0x0000000000000000000000000000000000000014': 'SLH-DSA-SHA2-128s precompile',
+  ...Object.fromEntries(Object.entries(VERIFIERS).map(([a, v]) => [a, `${v.name.replace(/ \(.*\)$/u, '')} verifier (0x${a.slice(-4)})`])),
+  [EXPIRY_VERIFIER]: 'Expiry verifier',
   '0x000000000000000000000000000000000000dead': 'Burn (0xdEaD)',
   '0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266': 'Faucet (dev key 0)',
   [KEYSTORE]: 'EIP-8130 Keystore',
-  [PQ_ALGORITHMS[1].authenticator]: 'ML-DSA-44 Authenticator',
-  [PQ_ALGORITHMS[2].authenticator]: 'leanSPHINCS Authenticator',
-  [PQ_ALGORITHMS[3].authenticator]: 'SLH-DSA-SHA2-128s Authenticator',
-  [LEGACY_LEAN_SPHINCS.authenticator]: 'leanSPHINCS Authenticator (legacy precompile)',
-  [LEAN_SPHINCS_VERIFIER]: 'leanSPHINCS reference verifier',
-  '0x3ab56364c71ac5a233846620f75f62e033edd914': 'PQ Frame Validator',
-  '0x86eb57b4ad5cd268a2ea9bbc98119c7c0f3e88df': 'PQ ECDSA Migrator (Keystore + SETCODEFROM)',
-  '0x05aa04330df0b7ef683e272388c20c85d5c9b51e': 'PQ Frame Validator v0.4.0',
-  '0x0960545324b1b5c1d89581adfd405a5c7b573e8f': 'PQ ECDSA Migrator v0.4.0 (SETCODEFROM)',
-  '0x55932d1326b58fd244b940c1179b42397f219242': 'PQ ECDSA Migrator v0.3.0 (SETCODEFROM)',
-  '0x78e141fd52ed37ebb239a3f75d1c3b14b05d2724': 'DelegationManager',
-  [PQ_FACTORY]: 'PQ Account Factory (legacy)',
-  [PQ_DELEGATOR]: 'PQ EIP-7702 DeleGator (Keystore)',
-  '0xcc3fb3758e089da2ce58080a427981bd4ff8d2c7': 'PQ EIP-7702 DeleGator v0.4.0',
-  '0x45345e00ece66551c48fe9e965f4783f3dadc50a': 'PQ EIP-7702 DeleGator v0.3.0',
-  '0xb1f6b2e6b6e28bfce0b670f284b4d3d9056fd2c7': 'PQ EIP-7702 DeleGator v0.2.0',
-  '0x03315d269b530facbbfc43db07dd673e2eb2892a': 'PQ EIP-7702 DeleGator v0.1.0',
+  '0xf891819cedf11cdeddaacb18651289e9a2e28739': 'ML-DSA-44 Authenticator',
+  '0x5f18cfd4f8b334e606a4d537d91aa2631aa7ec0f': 'leanSPHINCS Authenticator',
+  '0xc1b68904f30dfe493dc12ba660151eb08f7c833d': 'SLH-DSA-SHA2-128s Authenticator',
+  [PQ_FRAME_VALIDATOR]: 'PQ Frame Validator',
+  [PQ_SET_SELF_DELEGATE]: 'PQ SetSelfDelegate',
+  [DELEGATION_MANAGER]: 'DelegationManager',
+  [PQ_DELEGATOR]: 'PQ EIP-7702 DeleGator',
 };
 
 const blockCache = new Map();
 const decodedCache = new Map();
-const delegatorCodes = new Map();
 
 createServer(async (req, res) => {
   const url = new URL(req.url ?? '/', 'http://x');
@@ -250,13 +234,12 @@ async function getAddress(address) {
     code,
     codeSize: (code.length - 2) / 2,
     delegation: await getDelegation(address, code),
-    factoryAccount: await getFactoryAccount(code),
     isPQAccount: txs.some((t) => t.type === 6 && t.from === address),
     keystore: KNOWN[address] ? null : await getKeystoreAccount(address),
     label: KNOWN[address] ?? null,
     nonce: Number(nonce),
+    protocolVerifier: VERIFIERS[address] ? { gas: VERIFIERS[address].gas, keyText: VERIFIERS[address].keyText, name: VERIFIERS[address].name, poc: Boolean(VERIFIERS[address].poc) } : null,
     proxy: parseProxy(code),
-    referenceVerifier: address === LEAN_SPHINCS_VERIFIER ? await getLeanVerifierCodeMatch() : null,
     txs,
   };
 }
@@ -341,29 +324,25 @@ function describeActor(account, actorId, config) {
   const algorithmId = authenticatorAlgorithm(authenticator);
   return {
     algorithmId,
-    algorithmName: algorithmId ? authenticatorAlgo(authenticator).name : authenticator === K1_AUTHENTICATOR ? 'secp256k1 (ECDSA)' : null,
+    algorithmName: algorithmId ? authenticatorName(authenticator) : authenticator === K1_AUTHENTICATOR ? 'secp256k1 (ECDSA)' : null,
     authenticator,
     authenticatorLabel: KNOWN[authenticator] ?? null,
     expiry: config?.expiry ?? 0,
     isSelf,
-    label: isSelf ? 'ECDSA (account key)' : algorithmId ? `${authenticatorAlgo(authenticator).name} key` : 'actor',
+    label: isSelf ? 'ECDSA (account key)' : algorithmId ? `${authenticatorName(authenticator)} key` : 'actor',
     live,
     scope: config?.scope ?? null,
     scopeName: config && live ? scopeName(config.scope) : null,
   };
 }
 
-// Algorithm ID of an authenticator; the legacy leanSPHINCS authenticator keeps ID 2 (same algorithm, old parameters).
+// Algorithm ID of an authenticator (1 ML-DSA-44, 2 leanSPHINCS, 3 SLH-DSA), or null.
 function authenticatorAlgorithm(authenticator) {
-  if (authenticator?.toLowerCase() === LEGACY_LEAN_SPHINCS.authenticator) return 2;
-  const id = Object.keys(PQ_ALGORITHMS).find((k) => PQ_ALGORITHMS[k].authenticator === authenticator?.toLowerCase());
-  return id ? Number(id) : null;
+  return AUTHENTICATORS[authenticator?.toLowerCase()]?.id ?? null;
 }
 
-// The algorithm parameters an authenticator verifies with: the current set, or the removed precompile's.
-function authenticatorAlgo(authenticator) {
-  if (authenticator?.toLowerCase() === LEGACY_LEAN_SPHINCS.authenticator) return LEGACY_LEAN_SPHINCS;
-  return PQ_ALGORITHMS[authenticatorAlgorithm(authenticator)] ?? null;
+function authenticatorName(authenticator) {
+  return VERIFIERS[AUTHENTICATORS[authenticator?.toLowerCase()]?.verifier]?.name ?? null;
 }
 
 function scopeName(scope) {
@@ -387,130 +366,28 @@ function keystoreAddress(userSalt, bytecode, actors) {
   return hex(digest.subarray(12));
 }
 
-// Post-quantum authority of an EOA: an EIP-7702 delegation, the DeleGator's code adopted with EIP-8298
-// SETCODEFROM (ECDSA disabled), or the legacy EIP-7851 0xef0101 prefix. Neither ECDSA disable leaves
-// anything in receipts beyond the code change, so when it happened comes from the ECDSADisabled() event.
+// Post-quantum authority of an EOA: an EIP-7702 delegation, or its EIP-7851 0xef0101 variant once ECDSA is disabled
+// (registerAndDisableECDSA → SETSELFDELEGATE). The disable leaves nothing in receipts beyond the code change, so when
+// it happened comes from the DeleGator's ECDSADisabled() event.
 async function getDelegation(address, code) {
-  const parsed = await parseDelegation(code);
+  const parsed = parseDelegation(code);
   if (!parsed) return null;
-  const [pqKey, disabledLogs] = await Promise.all([
-    readPQKey(address),
-    parsed.ecdsaDisabled
-      ? rpc('eth_getLogs', [{ address, fromBlock: '0x0', toBlock: 'latest', topics: [ECDSA_DISABLED_TOPIC] }]).catch(() => [])
-      : [],
-  ]);
+  const disabledLogs = parsed.ecdsaDisabled
+    ? await rpc('eth_getLogs', [{ address, fromBlock: '0x0', toBlock: 'latest', topics: [ECDSA_DISABLED_TOPIC] }]).catch(() => [])
+    : [];
   const disabledLog = disabledLogs?.[0];
   return {
     ...parsed,
     delegateLabel: KNOWN[parsed.delegate] ?? null,
     disabledAt: disabledLog ? { blockNumber: Number(disabledLog.blockNumber), hash: disabledLog.transactionHash.toLowerCase() } : null,
-    pqAlgorithm: pqKey?.algorithm ?? null,
-    pqAlgorithmName: pqKey ? algorithmName(pqKey.algorithm) : null,
-    pqKeyHash: pqKey?.keyHash ?? null,
-    pqKeySource: pqKey?.source ?? null,
   };
 }
 
-async function parseDelegation(code) {
+function parseDelegation(code) {
   const c = (code ?? '').toLowerCase();
-  if (c.length === 48 && (c.startsWith(DELEGATION_PREFIX) || c.startsWith(DELEGATION_PREFIX_ECDSA_DISABLED))) {
-    const ecdsaDisabled = c.startsWith(DELEGATION_PREFIX_ECDSA_DISABLED);
-    return { delegate: `0x${c.slice(8)}`, ecdsaDisabled, kind: ecdsaDisabled ? 'eip7851' : 'eip7702', prefix: c.slice(0, 8) };
-  }
-  if (c.length > 2) {
-    for (const delegate of [PQ_DELEGATOR, ...LEGACY_PQ_DELEGATORS]) {
-      if (c === (await getDelegatorCode(delegate))) {
-        return { delegate, ecdsaDisabled: true, kind: 'setcodefrom', prefix: null };
-      }
-    }
-  }
-  return null;
-}
-
-async function getDelegatorCode(address) {
-  if (!delegatorCodes.has(address)) {
-    const code = (await rpc('eth_getCode', [address, 'latest']).catch(() => null))?.toLowerCase();
-    if (code && code.length > 2) delegatorCodes.set(address, code);
-  }
-  return delegatorCodes.get(address);
-}
-
-// pqKey() of DeleGator v0.3.0, falling back to the legacy ML-DSA-only pqKeyHash().
-async function readPQKey(address) {
-  const isZero = (w) => /^0x0*$/u.test(w);
-  const result = await rpc('eth_call', [{ data: PQ_KEY_SELECTOR, to: address }, 'latest']).catch(() => null);
-  if (result?.length === 130) {
-    const keyHash = `0x${result.slice(66)}`;
-    return isZero(keyHash) ? null : { algorithm: Number(BigInt(result.slice(0, 66))), keyHash, source: 'pqKey()' };
-  }
-  const legacy = await rpc('eth_call', [{ data: PQ_KEY_HASH_SELECTOR, to: address }, 'latest']).catch(() => null);
-  return legacy?.length === 66 && !isZero(legacy) ? { algorithm: 1, keyHash: legacy, source: 'pqKeyHash() (legacy)' } : null;
-}
-
-// Factory accounts are the account runtime followed by algorithm (32 bytes) || keccak256(publicKey).
-async function getFactoryAccount(code) {
-  const c = (code ?? '').toLowerCase();
-  if (c.length <= 2 + 128) return null;
-  const initCode = await getAccountInitCode();
-  if (!initCode || !hex(initCode).includes(c.slice(2, -128))) return null;
-  const algorithm = Number(BigInt(`0x${c.slice(-128, -64)}`));
-  return { algorithm, algorithmName: algorithmName(algorithm), keyHash: `0x${c.slice(-64)}` };
-}
-
-async function getAccountInitCode() {
-  return extractTrailingData(fromHex(await rpc('eth_getCode', [PQ_FACTORY, 'latest'])));
-}
-
-function algorithmName(id) {
-  return PQ_ALGORITHMS[id]?.name ?? `UNKNOWN(${id})`;
-}
-
-function algorithmWord(id) {
-  const word = new Uint8Array(32);
-  word[31] = id;
-  return word;
-}
-
-// The leanSPHINCS authenticator signs the 36-byte message hash ‖ 0x00000000.
-function verifyLeanSphincs(signature, hash, publicKey) {
-  if (hash.length !== 32) return false;
-  return verifyLeanSphincsMessage(signature, new Uint8Array([...hash, 0, 0, 0, 0]), publicKey);
-}
-
-// verify(bytes32 P, bytes32 root, bytes32 m0, bytes32 m1, bytes sig) of our bundled copy of the reference verifier,
-// run with eth_call at a scratch address: P and root are the 18-byte halves of the key and m1 the message's bytes 32 to
-// 35, each at the start of its word. The verifier returns false (it does not revert) for any invalid input.
-export async function verifyLeanSphincsMessage(signature, message, publicKey) {
-  if (publicKey.length !== 36 || message.length !== 36) return false;
-  const word = (b) => Buffer.from(b).toString('hex').padEnd(64, '0');
-  const length = signature.length.toString(16).padStart(64, '0');
-  const sig = Buffer.from(signature).toString('hex').padEnd(Math.ceil(signature.length / 32) * 64, '0');
-  const data = `${LEAN_SPHINCS_VERIFY_SELECTOR}${word(publicKey.subarray(0, 18))}${word(publicKey.subarray(18))}${word(message.subarray(0, 32))}${word(message.subarray(32))}${(160).toString(16).padStart(64, '0')}${length}${sig}`;
-  const result = await rpc('eth_call', [{ data, gas: '0x2faf080', to: SCRATCH_VERIFIER }, 'latest', { [SCRATCH_VERIFIER]: { code: LEAN_SPHINCS_RUNTIME } }]);
-  return /^0x0{63}1$/u.test(result ?? '');
-}
-
-// Whether the deployed reference verifier runs the same code as our bundled copy: byte for byte, and with the trailing
-// CBOR metadata (a hash of the compiler metadata, which depends on source paths) stripped from both.
-let leanVerifierCodeMatch = null;
-async function getLeanVerifierCodeMatch() {
-  if (leanVerifierCodeMatch) return leanVerifierCodeMatch;
-  const code = (await rpc('eth_getCode', [LEAN_SPHINCS_VERIFIER, 'latest']).catch(() => null))?.toLowerCase() ?? '0x';
-  const result = {
-    address: LEAN_SPHINCS_VERIFIER,
-    bundledSize: (LEAN_SPHINCS_RUNTIME.length - 2) / 2,
-    deployedSize: (code.length - 2) / 2,
-    executableMatches: code.length > 2 && stripMetadata(code) === stripMetadata(LEAN_SPHINCS_RUNTIME),
-    exactMatch: code === LEAN_SPHINCS_RUNTIME,
-  };
-  if (result.deployedSize) leanVerifierCodeMatch = result;
-  return result;
-}
-
-// Solidity appends CBOR metadata followed by its 2-byte length.
-function stripMetadata(code) {
-  const length = parseInt(code.slice(-4), 16);
-  return Number.isFinite(length) && length * 2 + 4 < code.length - 2 ? code.slice(0, -(length * 2 + 4)) : code;
+  if (c.length !== 48 || !(c.startsWith(DELEGATION_PREFIX) || c.startsWith(DELEGATION_PREFIX_ECDSA_DISABLED))) return null;
+  const ecdsaDisabled = c.startsWith(DELEGATION_PREFIX_ECDSA_DISABLED);
+  return { delegate: `0x${c.slice(8)}`, ecdsaDisabled, kind: ecdsaDisabled ? 'eip7851' : 'eip7702', prefix: c.slice(0, 8) };
 }
 
 // ECDSA signature of a regular (type 0-4) transaction: the signing hash recomputed from the raw bytes (the payload
@@ -644,7 +521,7 @@ function keyInfo(account, actorId, authenticator = null, scope = null) {
   return {
     actorId: actorId.toLowerCase(),
     algorithmId,
-    algorithmName: algorithmId ? authenticatorAlgo(auth).name : auth === K1_AUTHENTICATOR ? 'ECDSA' : null,
+    algorithmName: algorithmId ? authenticatorName(auth) : auth === K1_AUTHENTICATOR ? 'ECDSA' : null,
     authenticator: auth,
     authenticatorLabel: KNOWN[auth] ?? null,
     isSelf,
@@ -690,7 +567,7 @@ function decodeAccountChanges(data) {
     signatureSize: (signature.length - 2) / 2 - 20,
     signer,
     signerLabel: KNOWN[signer] ?? null,
-    signerName: signer === K1_AUTHENTICATOR ? 'ECDSA' : (authenticatorAlgo(signer)?.name ?? KNOWN[signer] ?? signer),
+    signerName: signer === K1_AUTHENTICATOR ? 'ECDSA' : (authenticatorName(signer) ?? KNOWN[signer] ?? signer),
   };
 }
 
@@ -719,33 +596,30 @@ function decodeInput(data) {
     if (sig.startsWith('createAccount(')) {
       return { args: [], createAccount: decodeCreateAccount(data), signature: sig };
     }
+    // registerAndDisableECDSA(bytes keystoreCalldata): the DeleGator forwards the (optional) Keystore
+    // applySignedAccountChanges calldata, then SETSELFDELEGATEs to its implementation (code becomes 0xef0101‖DeleGator).
+    if (sig.startsWith('registerAndDisableECDSA(')) {
+      const inner = abiReader(data.slice(10)).bytes(32);
+      const keystoreChanges = inner.slice(0, 10).toLowerCase() === APPLY_CHANGES_SELECTOR ? decodeAccountChanges(inner) : null;
+      return { args: keystoreChanges ? [] : [`keystoreCalldata ${(inner.length - 2) / 2} bytes`], disablesECDSA: true, keystoreChanges, signature: sig };
+    }
+    if (sig === 'validateFrame()' && data.length > 10) {
+      const v = parseVerifyData(data);
+      if (v) return { args: [`authenticator ${v.authenticator}${KNOWN[v.authenticator] ? ` (${KNOWN[v.authenticator]})` : ''}`, `claim key ${v.claimKey}`], signature: sig };
+    }
   } catch {
     return { args: ['(could not decode)'], signature: sig };
   }
-  if (sig.endsWith('(uint8,bytes,bytes)')) return { args: decodeRegisterArgs(data), signature: sig };
   const args = [];
   for (let i = 10; i + 64 <= data.length; i += 64) args.push(`0x${data.slice(i, i + 64)}`);
-  if (sig.includes('(uint8,') && args[0]) args[0] = `${Number(BigInt(args[0]))} (${algorithmName(Number(BigInt(args[0])))})`;
   return { args, signature: sig };
 }
 
-// (uint8 algorithm, bytes publicKey, bytes signature), summarising the dynamic bytes.
-function decodeRegisterArgs(data) {
-  const body = data.slice(10);
-  const word = (i) => BigInt(`0x${body.slice(i * 64, i * 64 + 64) || '0'}`);
-  const bytesAt = (offset) => {
-    const start = Number(offset) * 2;
-    const length = Number(BigInt(`0x${body.slice(start, start + 64) || '0'}`));
-    return `0x${body.slice(start + 64, start + 64 + length * 2)}`;
-  };
-  const algorithm = Number(word(0));
-  const publicKey = bytesAt(word(1));
-  const signature = bytesAt(word(2));
-  return [
-    `${algorithm} (${algorithmName(algorithm)})`,
-    `publicKey ${(publicKey.length - 2) / 2} bytes, keccak ${hex(keccak_256(fromHex(publicKey)))}`,
-    `signature ${(signature.length - 2) / 2} bytes (proof of possession)`,
-  ];
+// DeleGator VERIFY frame data: validateFrame() selector ‖ authenticator (20 B) ‖ claim key (32 B).
+function parseVerifyData(data) {
+  const d = (data ?? '').toLowerCase();
+  if (!d.startsWith(VALIDATE_FRAME_SELECTOR) || d.length !== 2 + 112) return null;
+  return { authenticator: `0x${d.slice(10, 50)}`, claimKey: `0x${d.slice(50)}` };
 }
 
 function selector(sig) {
@@ -796,7 +670,7 @@ async function getTransaction(hash) {
   const allLogs = logs.length ? logs : (receipt?.frameReceipts ?? []).flatMap((r) => decodeLogs(r.logs));
   const ecdsa = {
     // Current state only: the node does not keep historical state.
-    senderNow: await parseDelegation(fromCode),
+    senderNow: parseDelegation(fromCode),
     disabledInTx: allLogs.some((l) => l.event === 'ECDSADisabled()'),
   };
   const keystoreChanges = summarizeKeystoreLogs(allLogs);
@@ -848,79 +722,20 @@ async function analyzeFrameTx(raw, node, receipt) {
   const signedHash = sigHash(tx);
   const frameReceipts = receipt?.frameReceipts ?? [];
 
-  const deployFrame = tx.frames.find((f) => f.mode === 0 && f.target === PQ_FACTORY);
-  const [accountCode, factoryCode] = await Promise.all([
-    // Latest state: the node may not keep historical state; both codes are immutable.
-    rpc('eth_getCode', [sender, 'latest']),
-    rpc('eth_getCode', [PQ_FACTORY, 'latest']),
-  ]);
-  const accountInitCode = extractTrailingData(fromHex(factoryCode));
-  // EIP-7702 / SETCODEFROM EOAs commit their key in DeleGator storage (pqKey()), not in their code.
+  // Latest state: the node may not keep historical state.
+  const accountCode = await rpc('eth_getCode', [sender, 'latest']);
   const delegation = await getDelegation(sender, accountCode);
-  // Factory accounts end with algorithm || keyHash; legacy (ML-DSA-only) factory accounts end with keyHash.
-  const factoryAccount = delegation ? null : await getFactoryAccount(accountCode);
-  const committed = delegation
-    ? { algorithm: delegation.pqAlgorithm, keyHash: delegation.pqKeyHash }
-    : factoryAccount ?? (accountCode.length >= 66 ? { algorithm: 1, keyHash: `0x${accountCode.slice(-64)}` } : null);
-
+  const senderProxy = parseProxy(accountCode);
   const keystoreDeployFrame = tx.frames.find((f) => f.mode === 0 && f.target === KEYSTORE && f.data.startsWith(selector('createAccount(bytes32,bytes,(bytes32,address,uint16,bytes)[])')));
   const createAccount = keystoreDeployFrame ? decodeInput(keystoreDeployFrame.data)?.createAccount ?? null : null;
-  const senderProxy = parseProxy(accountCode);
 
-  const signatures = await Promise.all(tx.signatures.map(async (s) => {
-    const entry = {
-      index: s.index,
-      message: s.message,
-      messageIsSigHash: s.message === '0x',
-      scheme: s.scheme,
-      schemeName: SCHEMES[s.scheme] ?? `UNKNOWN(${s.scheme})`,
-      signer: s.signer,
-      size: s.signature.length,
-    };
-    const keystoreEntry = s.scheme === 0 ? await analyzeKeystoreEntry(s, sender, signedHash, { createAccount, delegation, senderProxy }) : null;
-    if (keystoreEntry) return Object.assign(entry, keystoreEntry);
-    // Legacy entries hold publicKey || signature; the algorithm is identified by the total length.
-    const isLegacyLean = s.signature.length === LEGACY_LEAN_SPHINCS.publicKeySize + LEGACY_LEAN_SPHINCS.signatureSize;
-    const algorithmId = isLegacyLean
-      ? 2
-      : Number(Object.keys(PQ_ALGORITHMS).find((id) => PQ_ALGORITHMS[id].publicKeySize + PQ_ALGORITHMS[id].signatureSize === s.signature.length));
-    const algo = isLegacyLean ? LEGACY_LEAN_SPHINCS : PQ_ALGORITHMS[algorithmId];
-    if (s.scheme !== 0 || !algo) return entry;
+  const proofs = await Promise.all(tx.frames.filter((f) => f.mode === MODE_PROOF).map((f) => analyzeProof(f, sender, signedHash)));
+  const verifications = await Promise.all(
+    tx.frames
+      .filter((f) => f.mode === 1 && parseVerifyData(f.data))
+      .map((f) => analyzeVerifyFrame(f, sender, signedHash, proofs, { createAccount, delegation, senderProxy })),
+  );
 
-    const publicKey = s.signature.subarray(0, algo.publicKeySize);
-    const signature = s.signature.subarray(algo.publicKeySize);
-    const message = s.message === '0x' ? signedHash : fromHex(s.message);
-    const keyHash = hex(keccak_256(publicKey));
-    const keyData = hex(new Uint8Array([...algorithmWord(algorithmId), ...fromHex(keyHash)]));
-    const committedKeyHash = committed?.keyHash ?? null;
-    const committedAlgorithm = committed?.algorithm ?? null;
-    const derivedAddress = !delegation && accountInitCode ? create2(PQ_FACTORY, algorithmId, keyHash, accountInitCode) : null;
-
-    return Object.assign(entry, {
-      accountInitCodeSize: accountInitCode?.length ?? 0,
-      algorithm: algo.name,
-      algorithmId,
-      committedAlgorithm,
-      committedAlgorithmMatches: committedAlgorithm === algorithmId,
-      committedAlgorithmName: committedAlgorithm == null ? null : algorithmName(committedAlgorithm),
-      committedKeyHash,
-      committedKeyHashMatches: committedKeyHash === keyHash,
-      delegation,
-      deployFrameKeyHashMatches: deployFrame ? deployFrame.data === keyData : null,
-      derivedAddress,
-      derivedAddressMatchesSender: derivedAddress === sender,
-      keyData,
-      keyHash,
-      publicKey: hex(publicKey),
-      publicKeySize: publicKey.length,
-      signature: hex(signature),
-      signatureSize: signature.length,
-      format: 'legacy',
-      ...(await verifyEntry(algo, signature, message, publicKey)),
-    });
-  }));
-
-  const keyData = signatures.find((s) => s.keyData)?.keyData;
   const frames = tx.frames.map((f) => {
     const r = frameReceipts[f.index];
     const target = f.target ?? sender;
@@ -929,14 +744,15 @@ async function analyzeFrameTx(raw, node, receipt) {
       atomicBatch: Boolean(f.flags & 0x4),
       data: f.data,
       dataSize: (f.data.length - 2) / 2,
-      describe: describeFrame(f, target, sender, keyData),
+      describe: describeFrame(f, target, sender),
       executionGas: f.executionGas,
       flags: f.flags,
       index: f.index,
-      dataDecoded: decodeInput(f.data),
+      dataDecoded: f.mode === MODE_PROOF ? null : decodeInput(f.data),
       logs: decodeLogs(r?.logs),
       mode: f.mode,
       modeName: MODES[f.mode] ?? `MODE(${f.mode})`,
+      proof: proofs.find((p) => p.frameIndex === f.index) ?? null,
       receipt: r
         ? {
             executionGasUsed: Number(r.executionGasUsed ?? r.gasUsed),
@@ -950,100 +766,174 @@ async function analyzeFrameTx(raw, node, receipt) {
       targetIsSender: !f.target,
       targetLabel: target === sender ? 'sender' : (KNOWN[target] ?? null),
       value: f.value,
+      verification: verifications.find((v) => v.frameIndex === f.index) ?? null,
     };
   });
 
-  const gasLimit = tx.frames.reduce((n, f) => n + f.executionGas + f.stateGas, 0n);
   return {
     accountCodeSize: (accountCode.length - 2) / 2,
+    blobVersionedHashes: tx.blobVersionedHashes,
     checks: {
-      hashMatches: txHash(raw) === node.hash.toLowerCase(),
+      hashMatches: txHash(tx) === node.hash.toLowerCase(),
       nodeAgrees: nodeAgrees(tx, node),
       reencodeMatchesRaw: hex(reencode(tx)) === hex(raw),
     },
+    delegation,
     frames,
-    gasLimit,
-    maxFeePerGas: tx.maxFeePerGas,
+    gasLimit: BigInt(node.gas ?? 0),
+    maxFee: tx.maxFee,
     maxPriorityFeePerGas: tx.maxPriorityFeePerGas,
     nonceKeys: tx.nonceKeys,
+    proofs,
     sigHash: hex(signedHash),
-    signatures,
+    verifications,
+    witnessHash: hex(witnessHash(tx)),
   };
 }
 
-// EIP-8130 entry: authenticator (20 B) ‖ publicKey ‖ signature, validated on-chain by validateFrame() →
-// Keystore.authenticateActor(sender, sigHash, entry) → the authenticator. We verify the signature locally, then check
-// the key is a live actor of the sender in the Keystore (current state) and, for a Keystore-created account, that the
-// sender is the createAccount address of that key.
-async function analyzeKeystoreEntry(s, sender, signedHash, { createAccount, delegation, senderProxy }) {
-  if (s.signature.length < 20) return null;
-  const authenticator = hex(s.signature.subarray(0, 20));
-  const algorithmId = authenticatorAlgorithm(authenticator);
-  const algo = authenticatorAlgo(authenticator);
-  if (!algo || s.signature.length !== 20 + algo.publicKeySize + algo.signatureSize) return null;
+// PROOF frame: data = key (32) ‖ msg (32, zero → the sig hash) ‖ proof, target = the verifier. A failing claim makes
+// the whole transaction invalid, so an included transaction's claims were all accepted by the node; we check them
+// again locally where we have a verifier, with a negative control over the message with one bit flipped.
+async function analyzeProof(f, sender, signedHash) {
+  const verifier = f.target ?? sender;
+  const v = VERIFIERS[verifier];
+  const { key, msg, proof } = f.claim;
+  const msgIsSigHash = /^0x0{64}$/u.test(msg);
+  const message = msgIsSigHash ? signedHash : fromHex(msg);
+  const entry = {
+    algorithm: v?.name ?? null,
+    executionGas: f.executionGas,
+    frameIndex: f.index,
+    key,
+    keyText: v?.keyText ?? null,
+    layout: v ? v.layout(proof.length).map(([name, size]) => ({ name, size })) : [{ name: 'proof', size: proof.length }],
+    msg,
+    msgIsSigHash,
+    poc: Boolean(v?.poc),
+    proof: hex(proof),
+    proofSize: proof.length,
+    protocolVerifier: Boolean(v),
+    resolvedMsg: hex(message),
+    verifier,
+    verifierGas: v?.gas ?? null,
+    verifierLabel: KNOWN[verifier] ?? null,
+  };
+  // Public keys carried in the proof rather than in the key.
+  if (v && verifier.endsWith('81a4') && proof.length > 1312) entry.publicKey = hex(proof.subarray(0, 1312));
+  if (v && verifier.endsWith('81a2') && proof.length === 128) entry.publicKey = hex(proof.subarray(64));
+  if (!v?.verify) return { ...entry, tamperedVerifies: null, verificationError: null, localVerifier: v?.verifier ?? null, verifies: null };
+  const tampered = Uint8Array.from(message);
+  tampered[0] ^= 1;
+  try {
+    const keyBytes = fromHex(key);
+    return {
+      ...entry,
+      tamperedVerifies: Boolean(v.verify(keyBytes, tampered, proof)),
+      verificationError: null,
+      localVerifier: v.verifier,
+      verifies: Boolean(v.verify(keyBytes, message, proof)),
+    };
+  } catch (error) {
+    return { ...entry, tamperedVerifies: null, verificationError: String(error?.message ?? error), localVerifier: v.verifier, verifies: false };
+  }
+}
 
-  const publicKey = s.signature.subarray(20, 20 + algo.publicKeySize);
-  const signature = s.signature.subarray(20 + algo.publicKeySize);
-  const message = s.message === '0x' ? signedHash : fromHex(s.message);
-  const actorId = hex(keccak_256(publicKey));
+// 0x81a1: key = signer address left-padded, proof = v (0/1) ‖ r ‖ s, low-s.
+function verifySecp256k1Claim(key, msg, proof) {
+  if (proof.length !== 65 || proof[0] > 1) return false;
+  const r = toBigInt(proof.subarray(1, 33));
+  const s = toBigInt(proof.subarray(33));
+  if (s > SECP256K1_HALF_N) return false;
+  const { address } = recoverAddress(msg, r, s, proof[0]);
+  return address !== null && hex(key) === `0x${address.slice(2).padStart(64, '0')}`;
+}
+
+// 0x81a2: key = keccak256(qx ‖ qy)[12:] left-padded, proof = r ‖ s ‖ qx ‖ qy, low-s.
+function verifyP256Claim(key, msg, proof) {
+  if (proof.length !== 128) return false;
+  const s = toBigInt(proof.subarray(32, 64));
+  if (s > P256_HALF_N) return false;
+  const q = proof.subarray(64);
+  if (hex(key) !== `0x${'00'.repeat(12)}${hex(keccak_256(q).subarray(12)).slice(2)}`) return false;
+  return p256.verify(proof.subarray(0, 64), msg, new Uint8Array([4, ...q]), { lowS: true, prehash: false });
+}
+
+// 0x81a4 (PoC): key = keccak256(pk), proof = pk (1312) ‖ sig (2420), FIPS 204 with an empty context.
+function verifyMlDsaClaim(key, msg, proof) {
+  if (proof.length !== 1312 + 2420) return false;
+  const publicKey = proof.subarray(0, 1312);
+  return hex(keccak_256(publicKey)) === hex(key) && ml_dsa44.verify(proof.subarray(1312), msg, publicKey);
+}
+
+// 0x81a3: key = pk (PK.seed ‖ PK.root), proof = signature, verified with the spec's reference crate built to WebAssembly
+// (lean-sphincs-verifier/build.sh).
+function verifyLeanSphincsClaim(key, msg, proof) {
+  const { exports: e } = getLeanSphincs();
+  if (key.length !== e.public_key_size() || msg.length !== 32 || proof.length !== e.signature_size()) return false;
+  const pointers = [key, msg, proof].map((bytes) => {
+    const pointer = e.alloc(bytes.length);
+    new Uint8Array(e.memory.buffer).set(bytes, pointer);
+    return [pointer, bytes.length];
+  });
+  try {
+    return e.verify_signature(...pointers.map(([pointer]) => pointer)) === 1;
+  } finally {
+    for (const [pointer, length] of pointers) e.dealloc(pointer, length);
+  }
+}
+
+let leanSphincs = null;
+function getLeanSphincs() {
+  leanSphincs ??= new WebAssembly.Instance(
+    new WebAssembly.Module(readFileSync(join(import.meta.dirname, 'lib/lean-sphincs-verifier.wasm'))),
+    {},
+  );
+  return leanSphincs;
+}
+
+// DeleGator VERIFY frame: validateFrame() → PQFrameValidator → Keystore.authenticateActor(sender, sigHash,
+// authenticator ‖ claimKey) → the authenticator checks HASCLAIM(verifier, claimKey, sigHash) and returns the actor ID,
+// which must be a live non-self actor of the sender. We find the PROOF frame proving that claim and check the actor in
+// the Keystore (current state) and, for a Keystore-created account, that the sender is its createAccount address.
+async function analyzeVerifyFrame(f, sender, signedHash, proofs, { createAccount, delegation, senderProxy }) {
+  const { authenticator, claimKey } = parseVerifyData(f.data);
+  const auth = AUTHENTICATORS[authenticator];
+  const proof = auth ? proofs.find((p) => p.verifier === auth.verifier && p.key === claimKey && p.resolvedMsg === hex(signedHash)) : null;
+  const actorId = auth ? auth.actorId(claimKey) : null;
   const [config, ecdsaConfig] = await Promise.all([
-    readActorConfig(sender, actorId),
+    actorId ? readActorConfig(sender, actorId) : null,
     readActorConfig(sender, `0x${sender.slice(2).padStart(64, '0')}`),
   ]);
-  const actor = describeActor(sender, actorId, config);
+  const actor = actorId ? describeActor(sender, actorId, config) : null;
 
   // Keystore-created accounts: recompute the CREATE2 address of a single admin actor with a proxy to the DeleGator.
   const deployActors = createAccount?.actors ?? null;
-  const derivedAddress = delegation
-    ? null
-    : keystoreAddress(createAccount?.userSalt ?? `0x${'00'.repeat(32)}`, createAccount?.bytecode ?? proxyCode(senderProxy?.implementation ?? PQ_DELEGATOR), deployActors ?? [{ actorId, authenticator, policyData: '0x', scope: actor.scope ?? 0 }]);
+  const derivedAddress =
+    delegation || !actorId
+      ? null
+      : keystoreAddress(createAccount?.userSalt ?? `0x${'00'.repeat(32)}`, createAccount?.bytecode ?? proxyCode(senderProxy?.implementation ?? PQ_DELEGATOR), deployActors ?? [{ actorId, authenticator, policyData: '0x', scope: actor.scope ?? 0 }]);
 
   return {
     actor,
-    actorAuthenticatorMatches: actor.live && actor.authenticator === authenticator,
+    actorAuthenticatorMatches: Boolean(actor?.live && actor.authenticator === authenticator),
     actorId,
-    algorithm: algo.name,
-    algorithmId,
+    algorithm: auth ? VERIFIERS[auth.verifier].name : null,
+    approval: approvalName(f.flags),
     authenticator,
     authenticatorLabel: KNOWN[authenticator] ?? null,
+    claimKey,
     delegation,
-    deployFrameBindsKey: deployActors ? deployActors.length === 1 && deployActors[0].actorId === actorId && deployActors[0].authenticator === authenticator : null,
+    deployFrameBindsKey: deployActors && actorId ? deployActors.length === 1 && deployActors[0].actorId === actorId && deployActors[0].authenticator === authenticator : null,
     deployFrameCode: createAccount?.proxy ?? null,
     derivedAddress,
     derivedAddressMatchesSender: derivedAddress === sender,
     ecdsaActorLive: Boolean(ecdsaConfig && !/^0x0{40}$/u.test(ecdsaConfig.authenticator)),
-    format: 'keystore',
-    keyHash: actorId,
-    publicKey: hex(publicKey),
-    publicKeySize: publicKey.length,
+    frameIndex: f.index,
+    proofFrame: proof?.frameIndex ?? null,
     senderProxy,
-    signature: hex(signature),
-    signatureSize: signature.length,
-    ...(await verifyEntry(algo, signature, message, publicKey)),
+    verifier: auth?.verifier ?? null,
+    verifierLabel: auth ? KNOWN[auth.verifier] : null,
   };
-}
-
-// Verify a PQ signature locally, with a negative control over the message with one bit flipped. Signatures of the
-// legacy leanSPHINCS parameter set (its precompile is gone) are reported as not verified.
-async function verifyEntry(algo, signature, message, publicKey) {
-  const tampered = Uint8Array.from(message);
-  tampered[0] ^= 1;
-  const common = {
-    legacyParameters: algo === LEGACY_LEAN_SPHINCS,
-    onChainVerifier: algo.verifierContract
-      ? { address: algo.verifierContract, kind: 'contract', label: KNOWN[algo.verifierContract] }
-      : { address: algo.precompile, kind: 'precompile', label: KNOWN[algo.precompile] },
-    precompile: algo.precompile,
-    referenceVerifierCode: algo.verifierContract ? await getLeanVerifierCodeMatch() : null,
-    verifier: algo.verifier ?? 'none (legacy parameter set)',
-  };
-  if (!algo.verify) return { ...common, tamperedVerifies: null, verificationError: null, verifies: null };
-  try {
-    const [verifies, tamperedVerifies] = await Promise.all([algo.verify(signature, message, publicKey), algo.verify(signature, tampered, publicKey)]);
-    return { ...common, tamperedVerifies, verificationError: null, verifies };
-  } catch (error) {
-    return { ...common, tamperedVerifies: null, verificationError: String(error?.message ?? error), verifies: false };
-  }
 }
 
 // Cross-check our decoding against the node's own JSON view of the transaction.
@@ -1053,49 +943,34 @@ function nodeAgrees(tx, node) {
   return (
     eq(tx.sender, node.from) &&
     tx.chainId === n(node.chainId) &&
-    tx.nonceSeq === n(node.nonce) &&
-    tx.maxFeePerGas === n(node.maxFeePerGas) &&
+    tx.nonce === n(node.nonce) &&
+    tx.maxFee === n(node.maxFee) &&
+    tx.maxPriorityFeePerGas === n(node.maxPriorityFeePerGas) &&
     tx.frames.length === (node.frames ?? []).length &&
     tx.frames.every((f, i) => {
       const o = node.frames[i];
       return f.mode === Number(o.mode) && f.flags === Number(o.flags) && eq(f.target, o.target) && f.value === n(o.value) && eq(f.data, o.data) && f.executionGas === n(o.executionGas) && f.stateGas === n(o.stateGas);
-    }) &&
-    tx.signatures.length === (node.signatures ?? []).length &&
-    tx.signatures.every((s, i) => eq(hex(s.signature), node.signatures[i].signature) && s.scheme === Number(node.signatures[i].scheme))
+    })
   );
 }
 
-// CREATE2 address: keccak256(0xff ++ deployer ++ salt ++ keccak256(initCode ++ key))[12:], where
-// key = algorithm (32 bytes) ++ keccak256(publicKey) is the factory calldata and salt = keccak256(key).
-function create2(factory, algorithmId, keyHash, initCode) {
-  const key = new Uint8Array([...algorithmWord(algorithmId), ...fromHex(keyHash)]);
-  const initCodeHash = keccak_256(new Uint8Array([...initCode, ...key]));
-  const digest = keccak_256(new Uint8Array([0xff, ...fromHex(factory), ...keccak_256(key), ...initCodeHash]));
-  return hex(digest.subarray(12));
-}
-
-// Return the data section after the first INVALID (0xfe) opcode, skipping PUSH immediates.
-function extractTrailingData(code) {
-  for (let i = 0; i < code.length; i++) {
-    const op = code[i];
-    if (op === 0xfe) return code.length > i + 1 ? code.subarray(i + 1) : null;
-    if (op >= 0x60 && op <= 0x7f) i += op - 0x5f;
-  }
-  return null;
-}
-
-function describeFrame(f, target, sender, keyData) {
+function describeFrame(f, target, sender) {
   const call = FUNCTIONS[f.data.slice(0, 10)] ?? '';
+  if (f.mode === MODE_PROOF) {
+    const v = VERIFIERS[target];
+    return v ? `Prove ${v.name.replace(/ \(.*\)$/u, '')} claim → verifier 0x${target.slice(-4)}` : 'Prove claim (unknown verifier)';
+  }
   if (target === KEYSTORE && call.startsWith('createAccount(')) return 'Create the account: Keystore.createAccount (ERC-1167 proxy → DeleGator, PQ key as admin actor)';
   if (target === KEYSTORE && call.startsWith('applySignedAccountChanges(')) return 'Apply signed Keystore account changes';
-  if (f.mode === 1 && call === 'validateFrame()') return `validateFrame() → Keystore.authenticateActor → authenticator → APPROVE(${approvalName(f.flags)})`;
-  if (f.mode === 0 && target === PQ_FACTORY) {
-    return f.data === keyData
-      ? 'Deploy PQ account via factory (CREATE2 salt = keccak256(algorithm ‖ keccak256(publicKey)))'
-      : 'Call PQ account factory';
+  if (f.mode === 1 && target === EXPIRY_VERIFIER) return 'Expiry check';
+  if (f.mode === 1 && call === 'validateFrame()') {
+    const v = parseVerifyData(f.data);
+    const name = v ? authenticatorName(v.authenticator) : null;
+    return `validateFrame() → Keystore.authenticateActor → ${name ? `${name.replace(/ \(.*\)$/u, '')} authenticator` : 'authenticator'} → HASCLAIM → APPROVE(${approvalName(f.flags)})`;
   }
-  if (f.mode === 1) return `Verify signature in account code → APPROVE(${approvalName(f.flags)})`;
+  if (f.mode === 1) return `Verify in account code → APPROVE(${approvalName(f.flags)})`;
   if (f.mode === 2) {
+    if (target === sender && f.data.startsWith(SET_DELEGATE_SELECTOR)) return 'Set delegate (EIP-7851 default code)';
     if (f.data === '0x' && f.value > 0n) return `Transfer ${formatEth(f.value)} ETH`;
     return target === sender ? 'Self call' : 'Contract call as sender';
   }
@@ -1117,7 +992,8 @@ function summarize(t, block) {
   };
   if (decoded) {
     const from = decoded.sender;
-    const to = decoded.frames.find((f) => f.mode === 2)?.target ?? null;
+    const sendFrame = decoded.frames.find((f) => f.mode === 2);
+    const to = sendFrame ? (sendFrame.target ?? from) : null;
     return {
       ...base,
       frameCount: decoded.frames.length,
@@ -1186,7 +1062,12 @@ async function decodeFrameTxs(blocks) {
   if (!hashes.length) return;
   const raws = await rpcBatch(hashes.map((h) => ['eth_getRawTransactionByHash', [h]]));
   hashes.forEach((h, i) => {
-    if (raws[i]) decodedCache.set(h, decodeFrameTx(fromHex(raws[i])));
+    if (!raws[i]) return;
+    try {
+      decodedCache.set(h, decodeFrameTx(fromHex(raws[i])));
+    } catch (error) {
+      console.warn(`Could not decode frame tx ${h}: ${error?.message ?? error}`);
+    }
   });
 }
 
