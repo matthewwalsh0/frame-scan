@@ -160,7 +160,7 @@ function changeRow(c, { account, verb } = {}) {
     `<span>Actor ID <b>${actorIdText(c.actorId)}</b></span>`,
     c.expiry ? `<span>Expires <b>${new Date(c.expiry * 1000).toLocaleString()}</b></span>` : '',
   ].join('');
-  const note = rm && c.isSelf ? ' <span class="muted">the account’s own ECDSA key can no longer act in the Keystore</span>' : '';
+  const note = rm && c.isSelf ? ' <span class="muted">the account’s own ECDSA key is no longer a Keystore actor of the account</span>' : '';
   return `<div class="chg ${add ? 'add' : 'rm'}"><span class="sign">${add ? '+' : '−'}</span><div><div class="line"><b>${title}</b> ${keyChip(c)} ${add ? scopeBadge(c) : ''}${note}</div><div class="meta">${meta}</div></div></div>`;
 }
 function batchCard(b) {
@@ -169,20 +169,20 @@ function batchCard(b) {
     <div class="ks-meta">
       <div><div class="k">Account</div>${addr(b.account)}</div>
       <div><div class="k">Signed by</div>${keyChip({ algorithmName: b.signerName, isSelf: b.signerName === 'ECDSA' })} <span class="muted">${num(b.signatureSize)} B</span></div>
-      <div><div class="k">Keystore</div>${addr(KEYSTORE, 'EIP-8130 Keystore')}</div>
+      <div><div class="k">Applied to</div>the account’s own storage <span class="muted">DELEGATECALL</span> ${addr(KEYSTORE, 'EIP-8130 Keystore')}</div>
     </div>
     ${b.changes.map((c) => changeRow(c)).join('')}
   </div>`;
 }
-function createCard(c) {
+function deployCard(c) {
   return `<div class="card" style="margin-top:6px">
-    <div class="ks-head">${keyPill}<span class="title">createAccount</span></div>
+    <div class="ks-head">${keyPill}<span class="title">Deploy PQ account</span><span class="pill tx">deterministic deployer · CREATE2</span>${c.templateMatches ? '<span class="pill ok">PQ account init code</span>' : '<span class="pill skip">other init code template</span>'}</div>
     <div class="ks-meta">
       <div><div class="k">New account</div>${addr(c.account)}</div>
-      <div><div class="k">Code</div>${c.proxy ? `ERC-1167 proxy → ${addr(c.proxy.implementation, c.proxy.implementationLabel)}` : `${num((c.bytecode.length - 2) / 2)} B`}</div>
-      <div><div class="k">User salt</div>${actorIdText(c.userSalt)}</div>
+      <div><div class="k">Code</div>ERC-1167 proxy → ${addr(c.delegator, c.delegatorLabel)}</div>
+      <div><div class="k">Salt</div>${actorIdText(c.salt)} <span class="muted">${num(c.initCodeSize)} B init code</span></div>
     </div>
-    ${c.actors.map((a) => changeRow(a, { verb: 'initial' })).join('')}
+    ${changeRow(c, { verb: 'initial' })}
   </div>`;
 }
 function eventRow(l) {
@@ -191,17 +191,14 @@ function eventRow(l) {
   if (d?.kind === 'authorize' || d?.kind === 'revoke') {
     return changeRow(d, { account: d.account }).replace('<div class="line">', `<div class="line"><span class="pill ${d.kind === 'revoke' ? 'bad' : 'ok'}">${esc(name)}</span>`).replace(/<b>(Authorize|Revoke)<\/b> /, '');
   }
-  if (d?.kind === 'created') {
-    return `<div class="chg new"><span class="sign">★</span><div><div class="line"><span class="pill t6">${esc(name)}</span> ${addr(d.account)} <span class="muted">created by the Keystore</span></div><div class="meta"><span>Code hash <b>${actorIdText(d.codeHash)}</b></span><span>User salt <b>${actorIdText(d.userSalt)}</b></span></div></div></div>`;
-  }
   const bad = l.event === 'ECDSADisabled()';
   return `<div class="chg ${bad ? 'rm' : 'neutral'}"><span class="sign">${bad ? '🔒' : '•'}</span><div><div class="line">${name ? `<span class="pill ${bad ? 'bad' : 'ok'}">${esc(name)}</span>` : `<span class="muted mono">${short(l.topics[0] ?? 'anonymous')}</span>`} <span class="muted">emitted by</span> ${addr(l.address, l.address === KEYSTORE ? 'Keystore' : null)}</div>${!name && l.topics.length > 1 ? `<div class="meta mono">${l.topics.slice(1).map(esc).join(' ')}</div>` : ''}</div></div>`;
 }
 const logsHtml = (logs) => `<div class="evs">${logs.map(eventRow).join('')}</div>`;
 function ecdsaBanner(e, from) {
   if (e.disabledInTx) {
-    const how = 'Both layers in one transaction: the account called its DeleGator’s <span class="mono">registerAndDisableECDSA</span>, which forwarded an ECDSA-signed change batch to the EIP-8130 Keystore that authorizes the post-quantum key and <b>revokes the account’s ECDSA actor</b> (Keystore layer), then ran EIP-7851 <span class="mono">SETSELFDELEGATE</span>, rewriting its <span class="mono">0xef0100</span> delegation indicator to <span class="mono">0xef0101‖DeleGator</span> (protocol layer).';
-    return `<div class="card" style="margin-top:14px;border-color:#7f1d1d">${ecdsaPill} <b>This transaction permanently disabled the ECDSA key of ${addr(from)}</b><div class="muted" style="margin-top:6px">${how} The signals are the account code, the Keystore’s <span class="mono">ActorRevoked</span> event and the DeleGator’s <span class="mono">ECDSADisabled()</span> event. From now on the node rejects ECDSA-signed txs from this account (they never reach a block), skips its 7702 authorizations, and it can only send post-quantum frame transactions.</div></div>`;
+    const how = 'Both layers in one transaction: the account called its DeleGator’s <span class="mono">registerAndDisableECDSA</span>, which DELEGATECALLed the EIP-8130 Keystore code with an ECDSA-signed change batch that authorizes the post-quantum key and <b>revokes the account’s ECDSA actor</b> in the account’s own storage (Keystore layer), then ran EIP-7851 <span class="mono">SETSELFDELEGATE</span>, rewriting its <span class="mono">0xef0100</span> delegation indicator to <span class="mono">0xef0101‖DeleGator</span> (protocol layer).';
+    return `<div class="card" style="margin-top:14px;border-color:#7f1d1d">${ecdsaPill} <b>This transaction permanently disabled the ECDSA key of ${addr(from)}</b><div class="muted" style="margin-top:6px">${how} The signals are the account code, the <span class="mono">ActorRevoked</span> event (emitted by the account) and the DeleGator’s <span class="mono">ECDSADisabled()</span> event. From now on the node rejects ECDSA-signed txs from this account (they never reach a block), skips its 7702 authorizations, and it can only send post-quantum frame transactions.</div></div>`;
   }
   if (e.senderNow?.ecdsaDisabled) return `<div class="card" style="margin-top:14px">${ecdsaPill} <span class="muted">The sender has since disabled its ECDSA key (current state): ${disableText(e.senderNow)}.</span></div>`;
   return '';
@@ -209,12 +206,14 @@ function ecdsaBanner(e, from) {
 function keystoreBanner(k, t) {
   if (!k || t.ecdsa.disabledInTx) return '';
   if (k.created.length) {
-    const keys = k.authorized.filter((a) => k.created.some((c) => c.account === a.account));
-    return k.created.map((c) => `<div class="card" style="margin-top:14px;border-color:#155e75"><div class="line" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">${keyPill} <b>New post-quantum account</b> ${addr(c.account)} <span class="muted">created by the Keystore with</span> ${keys.filter((a) => a.account === c.account).map((a) => `${keyChip(a)} ${scopeBadge(a)}`).join(' ')}</div></div>`).join('');
+    return k.created.map((c) => {
+      const keys = k.authorized.filter((a) => a.account === c.account);
+      return `<div class="card" style="margin-top:14px;border-color:#155e75"><div class="line" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">${keyPill} <b>New post-quantum account</b> ${addr(c.account)} <span class="muted">deployed via the deterministic deployer, keys in its own storage:</span> ${(keys.length ? keys : [c]).map((a) => `${keyChip(a)} ${scopeBadge(a)}`).join(' ')}</div></div>`;
+    }).join('');
   }
   if (t.type !== 6 && k.authorized.length && !k.revoked.length) {
     const a = k.authorized[0];
-    return `<div class="card" style="margin-top:14px;border-color:#4c3a99"><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">${keyPill} <b>Upgraded ${addr(a.account)} to post-quantum</b> <span class="muted">added</span> ${k.authorized.map((x) => `${keyChip(x)} ${scopeBadge(x)}`).join(' ')}</div><div class="muted" style="margin-top:8px">ECDSA was kept: it stays an admin actor in the Keystore and still controls the account at the protocol level. Frame transactions are validated with the post-quantum key.</div></div>`;
+    return `<div class="card" style="margin-top:14px;border-color:#4c3a99"><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">${keyPill} <b>Upgraded ${addr(a.account)} to post-quantum</b> <span class="muted">added</span> ${k.authorized.map((x) => `${keyChip(x)} ${scopeBadge(x)}`).join(' ')}</div><div class="muted" style="margin-top:8px">ECDSA was kept: it stays an admin actor in the account’s Keystore storage and still controls the account at the protocol level. Frame transactions are validated with the post-quantum key.</div></div>`;
   }
   return '';
 }
@@ -273,7 +272,7 @@ async function address(a) {
   const p = d.proxy;
   const pv = d.protocolVerifier;
   const kind = pv ? '<span class="pill t6">Protocol verifier</span>' : d.isPQAccount || k?.pqActors ? '<span class="pill t6">◆ Post-quantum account</span>' : g ? '<span class="pill tx">EIP-7702 account</span>' : d.codeSize ? '<span class="pill tx">Contract</span>' : '<span class="pill tx">Account</span>';
-  const origin = k?.created ? `<span class="pill tx">Keystore-created</span>` : g ? `<span class="pill tx">${g.ecdsaDisabled ? 'EIP-7851 EOA' : 'EIP-7702 EOA'}</span>` : '';
+  const origin = k?.created ? `<span class="pill tx">Deployed PQ account</span>` : g ? `<span class="pill tx">${g.ecdsaDisabled ? 'EIP-7851 EOA' : 'EIP-7702 EOA'}</span>` : '';
   const keyCard = (x) => `<div class="card key ${x.live ? 'live' : 'dead'}">
       <div class="top">${keyChip(x)}${x.live ? '<span class="pill ok">● Active</span>' : '<span class="pill bad">Revoked</span>'}</div>
       <div class="row"><span>Permission</span><span>${x.live ? scopeBadge(x) : '<span class="muted">—</span>'}</span></div>
@@ -283,7 +282,7 @@ async function address(a) {
       ${x.revokedIn ? `<div class="row"><span>Removed</span><span>${txLink(x.revokedIn.hash, 5)} <span class="muted">${blockLink(x.revokedIn.blockNumber)}</span></span></div>` : ''}
     </div>`;
   const keystore = k ? `<h2>Keys · EIP-8130 Keystore</h2>
-      <div class="muted" style="margin:-4px 0 12px">Held in the canonical ${addr(KEYSTORE, 'Keystore')}, not in the account. ${k.created ? `Account created in ${txLink(k.created.hash, 5)}.` : ''}${k.locked ? ' <span class="pill bad">locked</span>' : ''}</div>
+      <div class="muted" style="margin:-4px 0 12px">Held in the account’s own storage, managed by DELEGATECALLing the canonical ${addr(KEYSTORE, 'Keystore')} code. ${k.created ? `Account deployed in ${txLink(k.created.hash, 5)} via the deterministic deployer.` : ''}${k.locked ? ' <span class="pill bad">locked</span>' : ''}</div>
       <div class="keys">${k.actors.map(keyCard).join('')}</div>` : '';
   const proxy = p ? `<h2>Account code</h2><div class="card kv">
       <div class="k">ERC-1167 proxy to</div><div class="v">${addr(p.implementation, p.implementationLabel)} <span class="muted">validates exactly like an upgraded EOA</span></div>
@@ -318,10 +317,10 @@ function verificationChecks(v) {
   return [
     check(v.proofFrame !== null, 'Claim proven by a PROOF frame', v.proofFrame !== null ? `frame ${v.proofFrame} proves (${esc(v.verifierLabel ?? short(v.verifier ?? '', 4))}, claim key, sig hash), which the authenticator checks with HASCLAIM` : `no PROOF frame proves (${esc(v.verifierLabel ?? 'verifier')}, ${short(v.claimKey, 4)}, sig hash)`),
     v.delegation
-      ? check(Boolean(v.delegation.delegateLabel), 'Account runs the DeleGator', `${v.delegation.ecdsaDisabled ? 'EIP-7851 (0xef0101, ECDSA disabled)' : 'EIP-7702'} EOA delegated to ${esc(v.delegation.delegateLabel ?? short(v.delegation.delegate, 4))}; validateFrame() asks the Keystore to authenticate the key`)
-      : check(v.derivedAddressMatchesSender, 'Key ↔ sender', `Keystore createAccount CREATE2 (salt = keccak256(userSalt ‖ keccak256(keccak256(actorId ‖ authenticator ‖ scope))), ERC-1167 proxy → DeleGator) = ${short(v.derivedAddress, 4)}`),
-    a ? check(v.actorAuthenticatorMatches, 'Key is a Keystore actor', a.live ? `getActorConfig(sender, ${short(v.actorId, 4)}) → ${esc(a.authenticatorLabel ?? a.authenticator)}, scope ${esc(a.scopeName)} (current state)` : 'the actor ID is not a live actor of the sender (current state)') : check(false, 'Known authenticator', `${short(v.authenticator, 4)} is not a known PQ authenticator`),
-    v.deployFrameBindsKey !== null ? check(v.deployFrameBindsKey, 'Deploy frame binds key', 'createAccount’s only initial actor is this actor ID with this authenticator') : '',
+      ? check(Boolean(v.delegation.delegateLabel), 'Account runs the DeleGator', `${v.delegation.ecdsaDisabled ? 'EIP-7851 (0xef0101, ECDSA disabled)' : 'EIP-7702'} EOA delegated to ${esc(v.delegation.delegateLabel ?? short(v.delegation.delegate, 4))}; validateFrame() authenticates the key against the account’s own Keystore storage`)
+      : check(v.derivedAddressMatchesSender, 'Key ↔ sender', `CREATE2(deterministic deployer, salt 0, keccak256(init code template ‖ DeleGator ‖ authenticator ‖ actorId)) = ${short(v.derivedAddress, 4)}${v.deployFrame && !v.deployFrame.templateMatches ? '; the deploy frame uses another init code template' : ''}`),
+    a ? check(v.actorAuthenticatorMatches, 'Key is a Keystore actor', a.live ? `sender storage _actors[${short(v.actorId, 4)}][sender] → ${esc(a.authenticatorLabel ?? a.authenticator)}, scope ${esc(a.scopeName)} (current state)` : 'the actor ID is not a live actor in the sender’s storage (current state)') : check(false, 'Known authenticator', `${short(v.authenticator, 4)} is not a known PQ authenticator`),
+    v.deployFrameBindsKey !== null ? check(v.deployFrameBindsKey, 'Deploy frame binds key', 'the deploy frame creates the sender with this actor ID and authenticator in its init code') : '',
   ].join('');
 }
 
@@ -354,7 +353,8 @@ function proofCard(p, t) {
   </div>`;
 }
 
-// DeleGator VERIFY frame: validateFrame() ‖ authenticator ‖ claim key, authenticated by the Keystore.
+// DeleGator VERIFY frame: validateFrame() ‖ authenticator ‖ claim key, authenticated by the Keystore code against the
+// account's own storage.
 function verificationCard(v) {
   const a = v.actor;
   return `<div class="card">
@@ -365,10 +365,10 @@ function verificationCard(v) {
       <div class="k">Claim key</div><div class="v mono">${v.claimKey}</div>
       <div class="k">Proven by</div><div class="v">${v.proofFrame !== null ? `<span class="pill ok">frame ${v.proofFrame}</span>` : '<span class="pill bad">no matching PROOF frame</span>'}</div>
       <div class="k">Actor ID</div><div class="v mono">${v.actorId ?? '<span class="muted">—</span>'} ${v.actorId ? `<span class="muted">${v.actorId === v.claimKey ? 'the claim key (keccak256(pk))' : 'keccak256(claim key)'}</span>` : ''}</div>
-      <div class="k">Keystore actor</div><div class="v">${a?.live ? `<span class="pill ok">live</span> ${esc(a.scopeName)}` : '<span class="pill bad">not an actor</span>'} ${v.actorAuthenticatorMatches ? '<span class="pill ok">authenticator matches</span>' : ''} <span class="muted">current state</span></div>
+      <div class="k">Actor (account storage)</div><div class="v">${a?.live ? `<span class="pill ok">live</span> ${esc(a.scopeName)}` : '<span class="pill bad">not an actor</span>'} ${v.actorAuthenticatorMatches ? '<span class="pill ok">authenticator matches</span>' : ''} <span class="muted">current state</span></div>
       <div class="k">Sender’s ECDSA actor</div><div class="v">${v.ecdsaActorLive ? '<span class="pill bad">still an admin</span> <span class="muted">(VERIFY refuses it, but it can sign Keystore changes)</span>' : '<span class="pill ok">none / revoked</span>'}</div>
-      <div class="k">${v.delegation ? 'Account' : 'Derived account'}</div><div class="v">${v.delegation ? `${v.delegation.ecdsaDisabled ? 'EIP-7851 EOA (ECDSA disabled)' : 'EIP-7702 EOA'} → ${addr(v.delegation.delegate, v.delegation.delegateLabel)}` : `${addr(v.derivedAddress)} ${v.derivedAddressMatchesSender ? '<span class="pill ok">= sender</span>' : '<span class="pill bad">≠ sender</span>'} <span class="muted">Keystore.createAccount, ERC-1167 proxy → ${esc(v.senderProxy?.implementationLabel ?? v.deployFrameCode?.implementationLabel ?? 'DeleGator')}</span>`}</div>
-      <div class="k">On-chain path</div><div class="v muted">validateFrame() → PQ Frame Validator → Keystore.authenticateActor(sender, sig hash, authenticator ‖ key) → ${esc(v.authenticatorLabel ?? 'authenticator')} → APPROVE</div>
+      <div class="k">${v.delegation ? 'Account' : 'Derived account'}</div><div class="v">${v.delegation ? `${v.delegation.ecdsaDisabled ? 'EIP-7851 EOA (ECDSA disabled)' : 'EIP-7702 EOA'} → ${addr(v.delegation.delegate, v.delegation.delegateLabel)}` : `${addr(v.derivedAddress)} ${v.derivedAddressMatchesSender ? '<span class="pill ok">= sender</span>' : '<span class="pill bad">≠ sender</span>'} <span class="muted">deterministic deployer CREATE2, ERC-1167 proxy → ${esc(v.senderProxy?.implementationLabel ?? v.deployFrame?.delegatorLabel ?? 'DeleGator')}</span>`}</div>
+      <div class="k">On-chain path</div><div class="v muted">validateFrame() → PQ Frame Validator → DELEGATECALL Keystore.authenticateActor(self, sig hash, authenticator ‖ key) → ${esc(v.authenticatorLabel ?? 'authenticator')} → APPROVE</div>
     </div>
   </div>`;
 }
@@ -429,7 +429,7 @@ async function tx(hash) {
     const auths = t.authorizations.length ? `<h2>Authorization list (EIP-7702)</h2><div class="grid">${t.authorizations.map((a, i) => authorizationCard(a, i, t)).join('')}</div>` : '';
     const logs = t.logs.length ? `<h2>Events (${t.logs.length})</h2>${logsHtml(t.logs)}` : '';
     const d = t.inputDecoded;
-    const batch = d?.keystoreChanges ? `<h2>${d.disablesECDSA ? 'registerAndDisableECDSA · Keystore change batch' : 'Keystore change batch'}</h2>${batchCard(d.keystoreChanges)}` : '';
+    const batch = d?.keystoreChanges ? `<h2>${d.signature.startsWith('applySignedAccountChanges(') ? '' : `${esc(d.signature.replace(/\(.+\)$/, ''))} · `}Keystore change batch</h2>${batchCard(d.keystoreChanges)}` : '';
     const input = d?.keystoreChanges
       ? `<h2>Input</h2><details><summary>Raw calldata · ${num((t.input.length - 2) / 2)} bytes</summary><div class="bytes">${t.input}</div></details>`
       : `<h2>Input</h2>${d ? `<div style="margin-bottom:8px">${callText(d)}</div>` : ''}<div class="bytes">${t.input}</div>`;
@@ -454,7 +454,7 @@ async function tx(hash) {
     const used = f.receipt ? f.receipt.executionGasUsed : 0;
     const data = f.proof
       ? `<div class="k">Data</div><div class="v mono">key ‖ msg ‖ proof <span class="muted">(${num(f.dataSize)} B, see the proof below)</span></div>`
-      : f.dataDecoded?.createAccount || f.dataDecoded?.keystoreChanges ? '' : `<div class="k">Data</div><div class="v mono">${f.dataDecoded ? `${callText(f.dataDecoded)}<br/>` : ''}${f.dataSize ? `${esc(f.data)} <span class="muted">(${f.dataSize} B)</span>` : '<span class="muted">empty</span>'}</div>`;
+      : f.dataDecoded?.deployAccount || f.dataDecoded?.keystoreChanges ? '' : `<div class="k">Data</div><div class="v mono">${f.dataDecoded ? `${callText(f.dataDecoded)}<br/>` : ''}${f.dataSize ? `${esc(f.data)} <span class="muted">(${f.dataSize} B)</span>` : '<span class="muted">empty</span>'}</div>`;
     return `<div class="card frame" style="--c:${c}">
       <div class="frame-head"><span class="idx">FRAME ${f.index}</span><span class="pill m-${f.modeName}">${f.modeName}</span>${statusPill(f.receipt?.status)}<span class="desc">${esc(f.describe)}</span></div>
       <div class="kv">
@@ -467,8 +467,8 @@ async function tx(hash) {
       </div>
       ${f.proof ? proofCard(f.proof, t) : ''}
       ${f.verification ? verificationCard(f.verification) : ''}
-      ${f.dataDecoded?.createAccount ? createCard(f.dataDecoded.createAccount) : f.dataDecoded?.keystoreChanges ? batchCard(f.dataDecoded.keystoreChanges) : ''}
-      ${f.proof || f.dataDecoded?.createAccount || f.dataDecoded?.keystoreChanges ? `<details><summary>Raw frame data · ${num(f.dataSize)} bytes</summary><div class="bytes">${esc(f.data)}</div></details>` : ''}
+      ${f.dataDecoded?.deployAccount ? deployCard(f.dataDecoded.deployAccount) : f.dataDecoded?.keystoreChanges ? batchCard(f.dataDecoded.keystoreChanges) : ''}
+      ${f.proof || f.dataDecoded?.deployAccount || f.dataDecoded?.keystoreChanges ? `<details><summary>Raw frame data · ${num(f.dataSize)} bytes</summary><div class="bytes">${esc(f.data)}</div></details>` : ''}
       ${f.logs.length ? `<div class="muted" style="margin:12px 0 6px;font-size:12px;text-transform:uppercase;letter-spacing:.05em">Events (${f.logs.length})</div>${logsHtml(f.logs)}` : ''}
       </div>`;
   }).join('')}</div>`;
