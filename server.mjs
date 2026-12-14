@@ -1,17 +1,21 @@
 // Frame Scan: a standalone local block explorer with EIP-8141 (type 0x06) support.
 // Decodes frame transactions from the node's raw bytes with its own RLP/EIP-8141 codec and checks the claims of their
-// PROOF frames (secp256k1, leanSPHINCS, ML-DSA-44, SLH-DSA) independently. Shares no code with the wallet.
+// PROOF frames (secp256k1, leanSPHINCS, ML-DSA-65, SLH-DSA) independently. Also decodes the PQ transactions of the
+// Base (EIP-8130, type 0x79) and Monad (type 0x40) devnets and verifies their sender signatures. Shares no code with the
+// wallet.
 //
-// Usage: npm start   → http://127.0.0.1:8780   (env: RPC, PORT, KEYSTORE, PQ_DELEGATOR)
+// Usage: npm start   → http://127.0.0.1:8780   (env: RPC, PORT, KEYSTORE, PQ_DELEGATOR, PQ_MODE)
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { keccak_256 } from '@noble/hashes/sha3.js';
-import { ml_dsa44 } from '@noble/post-quantum/ml-dsa.js';
+import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { slh_dsa_sha2_128s } from '@noble/post-quantum/slh-dsa.js';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 
+import * as baseTx from './lib/base-tx.mjs';
 import { decodeFrameTx, fromHex, hex, MODE_PROOF, MODES, reencode, sigHash, txHash, witnessHash } from './lib/frame-tx.mjs';
+import * as monadTx from './lib/monad-tx.mjs';
 import * as rlp from './lib/rlp.mjs';
 
 const HOST = process.env.HOST ?? '127.0.0.1';
@@ -40,6 +44,21 @@ const PROXY_PREFIX = '0x363d3d373d3d3d363d73';
 const PROXY_SUFFIX = '5af43d82803e903d91602b57fd5bf3';
 const RPC = process.env.RPC ?? 'http://127.0.0.1:8545';
 const SCAN_DEPTH = 20_000;
+// How each devnet supports PQ accounts, by chain ID (override with PQ_MODE): EIP-8141 frame transactions, EIP-8130 Base
+// transactions (type 0x79) authenticated by the Keystore, whose records it keeps in its own storage keyed by account,
+// or Monad type 0x40 transactions with FLEX_AUTH.
+const PQ_MODES = { 1337: 'frame', 20143: 'monad', 84531337: 'base' };
+const BASE_TX_TYPE = baseTx.BASE_TX_TYPE;
+const MONAD_TX_TYPE = monadTx.MONAD_TX_TYPE;
+// Intrinsic gas of the Base transaction subset (geth core/pq_base.go), without the sender_auth cost.
+const BASE_TX_BASE_COST = 12000n;
+const BASE_TX_FIRST_CALL_COST = 2600n;
+const BASE_TX_VALUE_TRANSFER_COST = 6000n;
+const BASE_TX_K1_AUTH_COST = 5100;
+const BASE_TX_AUTH_OVERHEAD = 2100;
+// EIP-7708 ETH transfer logs (Monad).
+const TRANSFER_LOG_ADDRESS = '0xfffffffffffffffffffffffffffffffffffffffe';
+const PQ_TX_TYPES = [6, BASE_TX_TYPE, MONAD_TX_TYPE];
 
 // EIP-7702 delegation indicator, and the EIP-7851 variant marking a permanently disabled ECDSA authority.
 const DELEGATION_PREFIX = '0xef0100';
@@ -75,10 +94,10 @@ export const VERIFIERS = {
     verifier: 'leanVM lean_sphincs at c61a17c4 (WebAssembly)',
   },
   '0x00000000000000000000000000000000000081a4': {
-    gas: 4500,
+    gas: 6500,
     keyText: 'keccak256(public key)',
-    layout: (n) => [['public key', 1312], ['signature', n - 1312]],
-    name: 'ML-DSA-44 (FIPS 204)',
+    layout: (n) => [['public key', 1952], ['signature', n - 1952]],
+    name: 'ML-DSA-65 (FIPS 204)',
     poc: true,
     verify: verifyMlDsaClaim,
     verifier: '@noble/post-quantum',
@@ -97,10 +116,23 @@ export const VERIFIERS = {
 // EIP-8130 authenticators of PQ keys (PQClaimAuthenticator): each checks HASCLAIM(verifier, key, hash) for the 32-byte
 // claim key it is given and returns the actor ID, keccak256(key) or the key itself (ML-DSA and leanSPHINCS, whose key is
 // keccak256(pk)).
+// The Base devnet's authenticators instead take sender_auth = authenticator ‖ pk ‖ signature, check it with the
+// verifier's precompile and return keccak256(pk) as the actor ID.
+const BASE_AUTHENTICATORS = {
+  '0xe5391806c1aba7ae89bec48116fe6b310c9616ed': { id: 1, publicKeySize: 1952, signatureSize: 3309, verifier: '0x00000000000000000000000000000000000081a4' },
+  '0xb764b7d8a0d59d1532d0b95752e92da1d4a462d3': { id: 2, publicKeySize: 36, signatureSize: 5646, verifier: '0x00000000000000000000000000000000000081a3' },
+  '0x2d9db28198f39f887060a56f09ff9734a0c226ef': { id: 3, publicKeySize: 32, signatureSize: 7856, verifier: '0x00000000000000000000000000000000000081a5' },
+};
 const AUTHENTICATORS = {
   '0xf891819cedf11cdeddaacb18651289e9a2e28739': { actorId: (key) => key, id: 1, verifier: '0x00000000000000000000000000000000000081a4' },
   '0xc4a8ca7cd1cbf6252a9750d4a6697817cd7cbeb3': { actorId: (key) => key, id: 2, verifier: '0x00000000000000000000000000000000000081a3' },
   '0xc1b68904f30dfe493dc12ba660151eb08f7c833d': { actorId: (key) => hex(keccak_256(fromHex(key))), id: 3, verifier: '0x00000000000000000000000000000000000081a5' },
+  ...BASE_AUTHENTICATORS,
+};
+// Monad FLEX_AUTH schemes, verified with the claim verification of the matching protocol verifier.
+const MONAD_SCHEME_VERIFIERS = {
+  1: '0x00000000000000000000000000000000000081a4',
+  2: '0x00000000000000000000000000000000000081a5',
 };
 
 // Known contract ABI fragments, matched by selector / topic computed locally.
@@ -122,6 +154,7 @@ const EVENTS = Object.fromEntries(
     'ActorAuthorized(address,bytes32,bytes)',
     'ActorRevoked(address,bytes32)',
     'ECDSADisabled()',
+    'Transfer(address,address,uint256)',
   ].map((sig) => [topic(sig), sig]),
 );
 const VALIDATE_FRAME_SELECTOR = selector('validateFrame()');
@@ -140,17 +173,23 @@ const KNOWN = {
   '0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266': 'Faucet (dev key 0)',
   [KEYSTORE]: 'EIP-8130 Keystore',
   [DETERMINISTIC_DEPLOYER]: 'Deterministic deployer',
-  '0xf891819cedf11cdeddaacb18651289e9a2e28739': 'ML-DSA-44 Authenticator',
+  '0xf891819cedf11cdeddaacb18651289e9a2e28739': 'ML-DSA-65 Authenticator',
   '0xc4a8ca7cd1cbf6252a9750d4a6697817cd7cbeb3': 'leanSPHINCS Authenticator',
   '0xc1b68904f30dfe493dc12ba660151eb08f7c833d': 'SLH-DSA-SHA2-128s Authenticator',
   [PQ_FRAME_VALIDATOR]: 'PQ Frame Validator',
   [PQ_SET_SELF_DELEGATE]: 'PQ SetSelfDelegate',
   [DELEGATION_MANAGER]: 'DelegationManager',
   [PQ_DELEGATOR]: 'PQ EIP-7702 DeleGator',
+  '0xe5391806c1aba7ae89bec48116fe6b310c9616ed': 'ML-DSA-65 Authenticator (Base)',
+  '0xb764b7d8a0d59d1532d0b95752e92da1d4a462d3': 'leanSPHINCS Authenticator (Base)',
+  '0x2d9db28198f39f887060a56f09ff9734a0c226ef': 'SLH-DSA-SHA2-128s Authenticator (Base)',
+  '0xe162e79ae2ff7bf7baad4a0ae48abe91abc321b4': 'EIP-7702 DeleGator (Base)',
+  [TRANSFER_LOG_ADDRESS]: 'EIP-7708 ETH transfer log',
 };
 
 const blockCache = new Map();
 const decodedCache = new Map();
+let pqMode = null;
 
 createServer(async (req, res) => {
   const url = new URL(req.url ?? '/', 'http://x');
@@ -171,6 +210,7 @@ createServer(async (req, res) => {
 }).listen(PORT, HOST, () => console.log(`Frame Scan on http://${HOST}:${PORT} (rpc ${RPC})`));
 
 async function handle(route, arg) {
+  pqMode ??= process.env.PQ_MODE ?? PQ_MODES[Number(await rpc('eth_chainId', []))] ?? 'frame';
   switch (route) {
     case 'home':
       return await getHome();
@@ -196,6 +236,8 @@ async function getHome() {
     chainId: Number(chainId),
     frameTxCount: txs.filter((t) => t.type === 6).length,
     latest,
+    pqMode,
+    pqTxCount: txs.filter((t) => PQ_TX_TYPES.includes(t.type)).length,
     recentBlocks: blocks.filter((b) => b.transactions.length).slice(-12).reverse().map(blockSummary),
     rpc: RPC,
     txCount: txs.length,
@@ -227,16 +269,20 @@ async function getAddress(address) {
   const txs = blocks
     .flatMap((b) => b.transactions.filter((t) => involves(t, address)).map((t) => summarize(t, b)))
     .reverse();
+  const keystore = KNOWN[address] ? null : await getKeystoreAccount(address, txs);
+  const monadAccount = pqMode === 'monad' ? await getMonadAccount(address, txs) : null;
   return {
     address,
     balance: BigInt(balance),
     code,
     codeSize: (code.length - 2) / 2,
     delegation: await getDelegation(address, code),
-    isPQAccount: txs.some((t) => t.type === 6 && t.from === address),
-    keystore: KNOWN[address] ? null : await getKeystoreAccount(address, txs),
+    isPQAccount: txs.some((t) => t.type === 6 && t.from === address) || Boolean(keystore?.pqActors && pqMode === 'base') || Boolean(monadAccount),
+    keystore,
     label: KNOWN[address] ?? null,
+    monadAccount,
     nonce: Number(nonce),
+    pqMode,
     protocolVerifier: VERIFIERS[address] ? { gas: VERIFIERS[address].gas, keyText: VERIFIERS[address].keyText, name: VERIFIERS[address].name, poc: Boolean(VERIFIERS[address].poc) } : null,
     proxy: parseProxy(code),
     txs,
@@ -251,14 +297,15 @@ function parseProxy(code) {
   return { implementation, implementationLabel: KNOWN[implementation] ?? null };
 }
 
-// The account's EIP-8130 Keystore record, kept in its own storage: actors from the ActorAuthorized / ActorRevoked
-// events it emits and from its deploy frame, each resolved to its current config from storage, plus the implicit
-// ECDSA (self) actor every EOA has.
+// The account's EIP-8130 Keystore record, kept in its own storage (frame devnet) or the Keystore's (Base): actors from
+// the ActorAuthorized / ActorRevoked events emitted there and from its deploy frame, each resolved to its current
+// config from storage, plus the implicit ECDSA (self) actor every EOA has. Monad has no Keystore.
 async function getKeystoreAccount(account, txs) {
+  if (pqMode === 'monad') return null;
   const accountTopic = `0x${account.slice(2).padStart(64, '0')}`;
   const logs =
     (await rpc('eth_getLogs', [
-      { address: account, fromBlock: '0x0', toBlock: 'latest', topics: [[ACTOR_AUTHORIZED_TOPIC, ACTOR_REVOKED_TOPIC], accountTopic] },
+      { address: keystoreHolder(account), fromBlock: '0x0', toBlock: 'latest', topics: [[ACTOR_AUTHORIZED_TOPIC, ACTOR_REVOKED_TOPIC], accountTopic] },
     ]).catch(() => null)) ?? [];
   const selfId = accountTopic;
   const actors = new Map([[selfId, { actorId: selfId, authorizedIn: null, revokedIn: null }]]);
@@ -295,8 +342,37 @@ async function getKeystoreAccount(account, txs) {
     actors: list.filter((a) => a.live || a.authorizedIn || a.revokedIn),
     created,
     ecdsaActorLive: ecdsa.live,
+    ecdsaRevoked: state ? Boolean(state.flags & FLAG_REVOKE_DEFAULT_EOA) : null,
     locked: state ? Boolean(state.flags & FLAG_LOCKED) : null,
     pqActors: list.filter((a) => a.live && a.algorithmId).length,
+    storage: keystoreHolder(account) === account ? 'account' : 'keystore',
+  };
+}
+
+// Where the Keystore keeps an account's records: the Keystore's own storage on Base, the account's on the frame devnet
+// (its DeleGator DELEGATECALLs the Keystore code).
+function keystoreHolder(account) {
+  return pqMode === 'base' ? KEYSTORE : account;
+}
+
+// Monad keeps no key registry: a FLEX_AUTH key controls keccak256(scheme_id ‖ pp)[12:], so the account's key comes
+// from its latest FLEX_AUTH transaction.
+async function getMonadAccount(address, txs) {
+  const latest = txs.find((t) => t.type === MONAD_TX_TYPE && t.from === address && t.flexScheme);
+  if (!latest) return null;
+  const rawHex = await rpc('eth_getRawTransactionByHash', [latest.hash]).catch(() => null);
+  if (!rawHex) return null;
+  const { flex } = monadTx.decodeMonadTx(fromHex(rawHex));
+  const derivedAddress = monadTx.flexAddress(flex.scheme, flex.publicKey);
+  return {
+    derivedAddress,
+    derivedAddressMatches: derivedAddress === address,
+    flexTxCount: txs.filter((t) => t.type === MONAD_TX_TYPE && t.from === address && t.flexScheme).length,
+    hash: latest.hash,
+    publicKey: hex(flex.publicKey),
+    publicKeySize: flex.publicKey.length,
+    scheme: flex.scheme,
+    schemeName: monadTx.SCHEMES[flex.scheme]?.name ?? null,
   };
 }
 
@@ -310,11 +386,11 @@ function findDeployment(account, txs) {
   return null;
 }
 
-// AccountState word of the account (slot keccak256(account ‖ 1) in its own storage): flags at bits 128-135 and the
+// AccountState word of the account (slot keccak256(account ‖ 1) in the Keystore holder's storage): flags at bits 128-135 and the
 // inline self (k1) actor's expiry and scope at bits 184-231 and 232-247. Storage reads work for any account.
 async function readAccountState(account) {
   const slot = hex(keccak_256(fromHex(`${account.slice(2).padStart(64, '0')}${'0'.repeat(63)}1`)));
-  const r = await rpc('eth_getStorageAt', [account, slot, 'latest']).catch(() => null);
+  const r = await rpc('eth_getStorageAt', [keystoreHolder(account), slot, 'latest']).catch(() => null);
   if (!r) return null;
   const w = BigInt(r);
   return { defaultEOAExpiry: Number((w >> 184n) & 0xffffffffffffn), defaultEOAScope: Number((w >> 232n) & 0xffffn), flags: Number((w >> 128n) & 0xffn) };
@@ -322,7 +398,7 @@ async function readAccountState(account) {
 
 // Current config of an actor of the account, as the Keystore's _resolveActorConfig resolves it: the self actor from
 // the account state while FLAG_REVOKE_DEFAULT_EOA is clear, otherwise the config word at
-// keccak256(account ‖ keccak256(actorId ‖ 0)) in the account's own storage (authenticator bits 0-159, expiry 160-207,
+// keccak256(account ‖ keccak256(actorId ‖ 0)) in the Keystore holder's storage (authenticator bits 0-159, expiry 160-207,
 // scope 208-223). Expired actors read as empty.
 async function readActorConfig(account, actorId, state) {
   const now = Math.floor(Date.now() / 1000);
@@ -333,7 +409,7 @@ async function readActorConfig(account, actorId, state) {
   }
   const inner = keccak_256(fromHex(`${actorId.slice(2)}${'0'.repeat(64)}`));
   const slot = hex(keccak_256(fromHex(`${account.slice(2).padStart(64, '0')}${hex(inner).slice(2)}`)));
-  const r = await rpc('eth_getStorageAt', [account, slot, 'latest']).catch(() => null);
+  const r = await rpc('eth_getStorageAt', [keystoreHolder(account), slot, 'latest']).catch(() => null);
   if (!r) return null;
   const w = BigInt(r);
   const config = { authenticator: `0x${(w & ((1n << 160n) - 1n)).toString(16).padStart(40, '0')}`, expiry: Number((w >> 160n) & 0xffffffffffffn), scope: Number((w >> 208n) & 0xffffn) };
@@ -359,7 +435,7 @@ function describeActor(account, actorId, config) {
   };
 }
 
-// Algorithm ID of an authenticator (1 ML-DSA-44, 2 leanSPHINCS, 3 SLH-DSA), or null.
+// Algorithm ID of an authenticator (1 ML-DSA-65, 2 leanSPHINCS, 3 SLH-DSA), or null.
 function authenticatorAlgorithm(authenticator) {
   return AUTHENTICATORS[authenticator?.toLowerCase()]?.id ?? null;
 }
@@ -536,12 +612,12 @@ function decodeLogs(logs) {
   });
 }
 
-// Structured Keystore event fields, for the UI to render as cards. The account emits them itself, as it DELEGATECALLs
-// the Keystore code.
+// Structured Keystore event fields, for the UI to render as cards. On the frame devnet the account emits them itself,
+// as it DELEGATECALLs the Keystore code; on Base the Keystore does.
 function decodeLogData(event, l) {
   if (!l.topics[1]) return null;
   const account = `0x${l.topics[1].slice(-40)}`.toLowerCase();
-  if (l.address.toLowerCase() !== account) return null;
+  if (l.address.toLowerCase() !== keystoreHolder(account)) return null;
   if (event === 'ActorAuthorized(address,bytes32,bytes)') {
     const w = l.data.slice(2);
     const length = Number(BigInt(`0x${w.slice(64, 128)}`));
@@ -610,6 +686,7 @@ function decodeAccountChanges(data) {
     signer,
     signerLabel: KNOWN[signer] ?? null,
     signerName: signer === K1_AUTHENTICATOR ? 'ECDSA' : (authenticatorName(signer) ?? KNOWN[signer] ?? signer),
+    storage: keystoreHolder(account) === account ? 'account' : 'keystore',
   };
 }
 
@@ -685,6 +762,7 @@ async function getTransaction(hash) {
     fee: BigInt(receipt?.gasUsed ?? 0) * BigInt(receipt?.effectiveGasPrice ?? 0),
     gasUsed: BigInt(receipt?.gasUsed ?? 0),
     payer: receipt?.payer?.toLowerCase() ?? node.from.toLowerCase(),
+    pqMode,
     raw: rawHex,
     rawSize: raw.length,
     receiptStatus: receipt ? Number(receipt.status) : null,
@@ -699,10 +777,15 @@ async function getTransaction(hash) {
     senderNow: parseDelegation(fromCode),
     disabledInTx: allLogs.some((l) => l.event === 'ECDSADisabled()'),
   };
+  if (type === BASE_TX_TYPE || type === MONAD_TX_TYPE) {
+    const pqTx = type === BASE_TX_TYPE ? await analyzeBaseTx(raw, node, receipt) : analyzeMonadTx(raw, node, receipt);
+    return { ...base, ecdsa, keystoreChanges: summarizeKeystoreLogs(allLogs), logs, ...pqTx };
+  }
   if (type !== 6) {
     let signature = null;
     try {
-      signature = analyzeEcdsaTx(raw, from);
+      // Base EIP-8130 (0x79) and Monad (0x40) transactions are not decoded: their signatures differ from types 0-4.
+      if (type !== BASE_TX_TYPE && type !== MONAD_TX_TYPE) signature = analyzeEcdsaTx(raw, from);
     } catch (error) {
       signature = { error: String(error?.message ?? error), scheme: 'ECDSA secp256k1' };
     }
@@ -847,7 +930,7 @@ async function analyzeProof(f, sender, signedHash) {
     verifierLabel: KNOWN[verifier] ?? null,
   };
   // Public keys carried in the proof rather than in the key.
-  if (v && verifier.endsWith('81a4') && proof.length > 1312) entry.publicKey = hex(proof.subarray(0, 1312));
+  if (v && verifier.endsWith('81a4') && proof.length > 1952) entry.publicKey = hex(proof.subarray(0, 1952));
   if (v && verifier.endsWith('81a3') && proof.length > 36) entry.publicKey = hex(proof.subarray(0, 36));
   if (!v?.verify) return { ...entry, tamperedVerifies: null, verificationError: null, localVerifier: v?.verifier ?? null, verifies: null };
   const tampered = Uint8Array.from(message);
@@ -876,11 +959,11 @@ function verifySecp256k1Claim(key, msg, proof) {
   return address !== null && hex(key) === `0x${address.slice(2).padStart(64, '0')}`;
 }
 
-// 0x81a4 (PoC): key = keccak256(pk), proof = pk (1312) ‖ sig (2420), FIPS 204 with an empty context.
+// 0x81a4 (PoC): key = keccak256(pk), proof = pk (1952) ‖ sig (3309), FIPS 204 ML-DSA-65 with an empty context.
 function verifyMlDsaClaim(key, msg, proof) {
-  if (proof.length !== 1312 + 2420) return false;
-  const publicKey = proof.subarray(0, 1312);
-  return hex(keccak_256(publicKey)) === hex(key) && ml_dsa44.verify(proof.subarray(1312), msg, publicKey);
+  if (proof.length !== 1952 + 3309) return false;
+  const publicKey = proof.subarray(0, 1952);
+  return hex(keccak_256(publicKey)) === hex(key) && ml_dsa65.verify(proof.subarray(1952), msg, publicKey);
 }
 
 // 0x81a3: key = keccak256(pk), proof = pk (PK.seed ‖ PK.root) ‖ signature, msg zero-padded to the scheme's message size,
@@ -958,6 +1041,288 @@ async function analyzeVerifyFrame(f, sender, signedHash, proofs, { deployAccount
   };
 }
 
+// Base transaction (EIP-8130, type 0x79). The node authenticates sender_auth = authenticator ‖ data with a capped
+// STATICCALL to Keystore.authenticateActor(sender, signing hash, sender_auth): the native secp256k1 authenticator
+// (address 1) recovers the sender from data = r ‖ s ‖ v (27/28) and returns the self actor, a PQ authenticator checks
+// data = pk ‖ signature with its verifier precompile and returns keccak256(pk), which must be a live actor of the sender
+// in the Keystore's storage. We verify the signature locally and look the actor up (current state).
+async function analyzeBaseTx(raw, node, receipt) {
+  const tx = baseTx.decodeBaseTx(raw);
+  const from = node.from.toLowerCase();
+  const sender = tx.sender ?? from;
+  const signedHash = baseTx.signingHash(tx);
+  const payloadBytes = new Uint8Array([9, 10, 11].flatMap((i) => [...rlp.encode(tx.payload[i])]));
+  const calls = tx.calls.flat();
+  const zeroBytes = payloadBytes.filter((b) => b === 0).length;
+  const firstCallCost = calls[0]?.to && calls[0].to !== sender ? BASE_TX_FIRST_CALL_COST : 0n;
+  const valueTransfers = calls.filter((c) => c.value > 0n && c.to !== sender).length;
+  const auth = await analyzeBaseAuth(tx, sender, signedHash);
+  const delegation = await getDelegation(sender, await rpc('eth_getCode', [sender, 'latest']));
+  return {
+    accountChanges: tx.accountChanges,
+    baseTx: {
+      calls: tx.calls.map((phase) => phase.map((c) => describeCall(c, sender))),
+      chainId: tx.chainId,
+      metadata: tx.metadata,
+      nonceKey: tx.nonceKey,
+      nonceSequence: tx.nonceSequence,
+      payer: tx.payer,
+      payerAuth: tx.payerAuth,
+      payerAuthSize: (tx.payerAuth.length - 2) / 2,
+      sender: tx.sender,
+      senderAuth: hex(tx.senderAuth),
+      senderAuthSize: tx.senderAuth.length,
+      validAfter: tx.validAfter,
+      validBefore: tx.validBefore,
+    },
+    checks: {
+      hashMatches: baseTx.txHash(raw) === node.hash.toLowerCase(),
+      nodeAgrees: baseNodeAgrees(tx, node),
+      reencodeMatchesRaw: hex(baseTx.reencode(tx)) === hex(raw),
+      senderAuthVerifies: auth.verifies,
+      senderMatchesFrom: sender === from,
+    },
+    delegation,
+    gasLimit: tx.gasLimit,
+    intrinsicGas: {
+      authCost: auth.kind === 'k1' ? BASE_TX_K1_AUTH_COST : null,
+      authCostText: auth.kind === 'k1' ? 'native secp256k1 authenticator' : `Keystore.authenticateActor STATICCALL gas + ${BASE_TX_AUTH_OVERHEAD}`,
+      base: BASE_TX_BASE_COST,
+      firstCall: firstCallCost,
+      payload: BigInt(zeroBytes * 4 + (payloadBytes.length - zeroBytes) * 16),
+      payloadSize: payloadBytes.length,
+      static: BASE_TX_BASE_COST + BigInt(zeroBytes * 4 + (payloadBytes.length - zeroBytes) * 16) + firstCallCost + BigInt(valueTransfers) * BASE_TX_VALUE_TRANSFER_COST,
+      valueTransfers: BigInt(valueTransfers) * BASE_TX_VALUE_TRANSFER_COST,
+    },
+    maxFeePerGas: tx.maxFeePerGas,
+    maxPriorityFeePerGas: tx.maxPriorityFeePerGas,
+    receiptGasUsed: BigInt(receipt?.gasUsed ?? 0),
+    senderAuth: auth,
+    signingHash: hex(signedHash),
+    signingPayload: '0x79 ‖ 0x00 ‖ rlp([chain_id … payer])',
+    signingPayloadSize: baseTx.signingPayload(tx).length,
+  };
+}
+
+async function analyzeBaseAuth(tx, sender, signedHash) {
+  const split = baseTx.splitSenderAuth(tx.senderAuth);
+  if (!split) return { error: 'sender_auth is shorter than an authenticator address', kind: 'invalid', size: tx.senderAuth.length, verifies: false };
+  const { authenticator, data } = split;
+  const state = await readAccountState(sender);
+  const entry = {
+    authenticator,
+    authenticatorLabel: KNOWN[authenticator] ?? null,
+    dataSize: data.length,
+    ecdsaRevoked: state ? Boolean(state.flags & FLAG_REVOKE_DEFAULT_EOA) : null,
+    size: tx.senderAuth.length,
+  };
+  if (authenticator === K1_AUTHENTICATOR) {
+    const actorId = `0x${sender.slice(2).padStart(64, '0')}`;
+    const actor = describeActor(sender, actorId, await readActorConfig(sender, actorId, state));
+    if (data.length !== 65) return { ...entry, actor, actorId, algorithm: 'secp256k1 (ECDSA)', error: 'expected r ‖ s ‖ v (65 bytes)', kind: 'k1', verifies: false };
+    const r = toBigInt(data.subarray(0, 32));
+    const s = toBigInt(data.subarray(32, 64));
+    const v = data[64];
+    const recovered = v === 27 || v === 28 ? recoverAddress(signedHash, r, s, v - 27) : { address: null, error: `v must be 27 or 28, got ${v}` };
+    return {
+      ...entry,
+      actor,
+      actorId,
+      algorithm: 'secp256k1 (ECDSA)',
+      kind: 'k1',
+      layout: [{ name: 'r', size: 32 }, { name: 's', size: 32 }, { name: 'v', size: 1 }],
+      localVerifier: '@noble/curves secp256k1',
+      lowS: s <= SECP256K1_HALF_N,
+      onChainPath: 'Keystore.authenticateActor → native secp256k1: ecrecover(signing hash, v, r, s) = sender → self actor (unless the Keystore revoked the default ECDSA key)',
+      r: word32(r),
+      recovered: recovered.address,
+      recoveryError: recovered.error,
+      s: word32(s),
+      v,
+      verifies: recovered.address === sender,
+    };
+  }
+  const auth = BASE_AUTHENTICATORS[authenticator];
+  if (!auth) return { ...entry, error: 'unknown authenticator', kind: 'unknown', verifies: null };
+  const publicKey = data.subarray(0, auth.publicKeySize);
+  const signature = data.subarray(auth.publicKeySize);
+  const actorId = hex(keccak_256(publicKey));
+  const actor = describeActor(sender, actorId, await readActorConfig(sender, actorId, state));
+  return {
+    ...entry,
+    actor,
+    actorAuthenticatorMatches: Boolean(actor.live && actor.authenticator === authenticator),
+    actorId,
+    algorithm: VERIFIERS[auth.verifier].name,
+    expectedPublicKeySize: auth.publicKeySize,
+    expectedSignatureSize: auth.signatureSize,
+    kind: 'pq',
+    layout: [{ name: 'public key', size: publicKey.length }, { name: 'signature', size: signature.length }],
+    onChainPath: `Keystore.authenticateActor → ${KNOWN[authenticator] ?? 'authenticator'} → verifier 0x${auth.verifier.slice(-4)} → actor keccak256(pk), live in the Keystore`,
+    publicKey: hex(publicKey),
+    publicKeySize: publicKey.length,
+    signature: hex(signature),
+    signatureSize: signature.length,
+    sizesMatch: publicKey.length === auth.publicKeySize && signature.length === auth.signatureSize,
+    verifier: auth.verifier,
+    verifierLabel: KNOWN[auth.verifier] ?? null,
+    ...verifyPqSignature(auth.verifier, publicKey, signature, signedHash),
+  };
+}
+
+// Monad native transaction (type 0x40): an ECDSA SIGNATURE feature recovers the sender; a FLEX_AUTH feature carries a
+// scheme ID, public key and signature over the signing payload, and the sender (SENDER feature) must be
+// keccak256(scheme_id ‖ pk)[12:]. Both are checked locally.
+function analyzeMonadTx(raw, node, receipt) {
+  const tx = monadTx.decodeMonadTx(raw);
+  const from = node.from.toLowerCase();
+  const signedHash = monadTx.signingHash(tx);
+  let auth;
+  if (tx.flex) {
+    const { authData, publicKey, scheme } = tx.flex;
+    const expected = monadTx.SCHEMES[scheme] ?? null;
+    const verifier = MONAD_SCHEME_VERIFIERS[scheme] ?? null;
+    const derivedAddress = monadTx.flexAddress(scheme, publicKey);
+    auth = {
+      algorithm: expected?.name ?? null,
+      derivedAddress,
+      derivedMatchesFrom: derivedAddress === from,
+      derivedMatchesSender: derivedAddress === tx.sender,
+      expectedPublicKeySize: expected?.publicKeySize ?? null,
+      expectedSignatureSize: expected?.signatureSize ?? null,
+      kind: 'flex',
+      layout: [{ name: 'scheme', size: 1 }, { name: 'public key', size: publicKey.length }, { name: 'signature', size: authData.length }],
+      publicKey: hex(publicKey),
+      publicKeySize: publicKey.length,
+      scheme,
+      signature: hex(authData),
+      signatureSize: authData.length,
+      sizesMatch: Boolean(expected && publicKey.length === expected.publicKeySize && authData.length === expected.signatureSize),
+      ...(verifier ? verifyPqSignature(verifier, publicKey, authData, signedHash) : { localVerifier: null, tamperedVerifies: null, verificationError: 'unknown scheme', verifies: null }),
+    };
+  } else if (tx.ecdsa) {
+    const { r, s, yParity } = tx.ecdsa;
+    const recovered = recoverAddress(signedHash, r, s, yParity);
+    auth = {
+      algorithm: 'secp256k1 (ECDSA)',
+      kind: 'ecdsa',
+      localVerifier: '@noble/curves secp256k1',
+      lowS: s <= SECP256K1_HALF_N,
+      r: word32(r),
+      recovered: recovered.address,
+      recoveryError: recovered.error,
+      s: word32(s),
+      verifies: recovered.address === from,
+      yParity,
+    };
+  } else {
+    auth = { kind: 'none', verifies: false };
+  }
+  const sender = tx.sender ?? (auth.kind === 'ecdsa' ? auth.recovered : null);
+  return {
+    checks: {
+      canonicalMatchesRaw: hex(monadTx.canonical(tx)) === hex(raw),
+      hashMatches: monadTx.txHash(tx) === node.hash.toLowerCase(),
+      nodeAgrees: monadNodeAgrees(tx, node),
+      senderAuthVerifies: auth.verifies,
+      senderMatchesFrom: sender === from,
+    },
+    gasLimit: tx.gasLimit,
+    maxFeePerGas: tx.maxFeePerGas,
+    maxPriorityFeePerGas: tx.maxPriorityFeePerGas,
+    monadTx: {
+      accessList: tx.accessList,
+      call: tx.call ? describeCall(tx.call, sender) : null,
+      chainId: tx.chainId,
+      features: tx.features.map((f) => ({ ...f, keyHex: `0x${f.key.toString(16).padStart(2, '0')}` })),
+      hasAux: tx.hasAux,
+      nonce: tx.nonce,
+      sender: tx.sender,
+      unknownFeatures: tx.unknownFeatures,
+    },
+    receiptGasUsed: BigInt(receipt?.gasUsed ?? 0),
+    senderAuth: auth,
+    signingHash: hex(signedHash),
+    signingPayload: tx.flex ? '0x40 ‖ rlp([chain_id, features]) with FLEX_AUTH auth_data emptied' : '0x40 ‖ rlp([chain_id, features]) with SIGNATURE = []',
+    signingPayloadSize: monadTx.signingPayload(tx).length,
+  };
+}
+
+// A PQ signature over the signing hash, checked with the claim verification of the protocol verifier (key = keccak256(pk)
+// and proof = pk ‖ signature for 0x81a3 / 0x81a4, key = pk and proof = signature for 0x81a5), with a negative control
+// over the message with one bit flipped.
+function verifyPqSignature(verifier, publicKey, signature, message) {
+  const v = VERIFIERS[verifier];
+  const [key, proof] = verifier.endsWith('81a5') ? [publicKey, signature] : [keccak_256(publicKey), new Uint8Array([...publicKey, ...signature])];
+  const tampered = Uint8Array.from(message);
+  tampered[0] ^= 1;
+  try {
+    return { localVerifier: v.verifier, tamperedVerifies: Boolean(v.verify(key, tampered, proof)), verificationError: null, verifies: Boolean(v.verify(key, message, proof)) };
+  } catch (error) {
+    return { localVerifier: v.verifier, tamperedVerifies: null, verificationError: String(error?.message ?? error), verifies: false };
+  }
+}
+
+function describeCall(c, sender) {
+  const to = c.to ?? null;
+  const data = c.data ?? '0x';
+  const value = c.value ?? 0n;
+  const call = FUNCTIONS[data.slice(0, 10)] ?? '';
+  let describe = to ? 'Contract call' : 'Create';
+  if (data === '0x' && value > 0n) describe = `Transfer ${formatEth(value)} ETH`;
+  else if (to === KEYSTORE && call.startsWith('applySignedAccountChanges(')) describe = 'Apply signed Keystore account changes';
+  else if (to === sender) describe = 'Self call';
+  return {
+    ...c,
+    data,
+    dataDecoded: decodeInput(data),
+    dataSize: (data.length - 2) / 2,
+    describe,
+    to,
+    toLabel: to === sender ? 'sender' : (KNOWN[to] ?? null),
+    value,
+  };
+}
+
+function baseNodeAgrees(tx, node) {
+  const eq = (a, b) => String(a ?? '').toLowerCase() === String(b ?? '').toLowerCase();
+  const n = (v) => BigInt(v ?? 0);
+  const calls = node.calls ?? [];
+  return (
+    eq(tx.sender, node.sender) &&
+    tx.chainId === n(node.chainId) &&
+    tx.nonceKey === n(node.nonceKey) &&
+    tx.nonceSequence === n(node.nonce) &&
+    tx.validAfter === n(node.validAfter) &&
+    tx.validBefore === n(node.validBefore) &&
+    tx.maxFeePerGas === n(node.maxFeePerGas) &&
+    tx.maxPriorityFeePerGas === n(node.maxPriorityFeePerGas) &&
+    tx.gasLimit === n(node.gas) &&
+    eq(tx.metadata, node.metadata) &&
+    eq(tx.payer, node.payer) &&
+    eq(hex(tx.senderAuth), node.senderAuth) &&
+    eq(tx.payerAuth, node.payerAuth) &&
+    tx.calls.length === calls.length &&
+    tx.calls.every((phase, p) => phase.length === calls[p].length && phase.every((c, i) => eq(c.to, calls[p][i].to) && c.value === n(calls[p][i].value) && eq(c.data, calls[p][i].data)))
+  );
+}
+
+function monadNodeAgrees(tx, node) {
+  const eq = (a, b) => String(a ?? '').toLowerCase() === String(b ?? '').toLowerCase();
+  const n = (v) => BigInt(v ?? 0);
+  return (
+    tx.chainId === n(node.chainId) &&
+    (tx.nonce ?? 0n) === n(node.nonce) &&
+    (tx.gasLimit ?? 0n) === n(node.gas) &&
+    (tx.maxFeePerGas ?? 0n) === n(node.maxFeePerGas) &&
+    (tx.maxPriorityFeePerGas ?? 0n) === n(node.maxPriorityFeePerGas) &&
+    eq(tx.call?.to, node.to) &&
+    (tx.call?.value ?? 0n) === n(node.value) &&
+    eq(tx.call?.data ?? '0x', node.input) &&
+    (tx.flex ? tx.flex.scheme === Number(node.scheme) && eq(tx.sender, node.from) : node.scheme == null)
+  );
+}
+
 // Cross-check our decoding against the node's own JSON view of the transaction.
 function nodeAgrees(tx, node) {
   const eq = (a, b) => String(a ?? '').toLowerCase() === String(b ?? '').toLowerCase();
@@ -1031,7 +1396,34 @@ function summarize(t, block) {
   }
   const from = t.from?.toLowerCase();
   const to = t.to?.toLowerCase() ?? null;
-  return { ...base, frameCount: 0, frameModes: [], from, fromLabel: KNOWN[from] ?? null, to, toLabel: KNOWN[to] ?? null, type: Number(t.type ?? 0), value: BigInt(t.value ?? 0) };
+  const type = Number(t.type ?? 0);
+  return {
+    ...base,
+    ...pqAuthSummary(t, type),
+    frameCount: 0,
+    frameModes: [],
+    from,
+    fromLabel: KNOWN[from] ?? null,
+    to,
+    toLabel: KNOWN[to] ?? null,
+    type,
+    value: BigInt(t.value ?? 0),
+  };
+}
+
+// Sender auth of a Base or Monad transaction, from the node's JSON: the authenticator (first 20 bytes of senderAuth) or
+// the FLEX_AUTH scheme.
+function pqAuthSummary(t, type) {
+  if (type === BASE_TX_TYPE) {
+    const authenticator = (t.senderAuth ?? '').slice(0, 42).toLowerCase();
+    const callCount = (t.calls ?? []).flat().length;
+    return { authName: authenticator === K1_AUTHENTICATOR ? 'ECDSA' : (authenticatorName(authenticator)?.replace(/ \(.*\)$/u, '') ?? 'unknown'), callCount };
+  }
+  if (type === MONAD_TX_TYPE) {
+    const flexScheme = t.scheme == null ? null : Number(t.scheme);
+    return { authName: flexScheme ? (monadTx.SCHEMES[flexScheme]?.name.replace(/ \(.*\)$/u, '') ?? `scheme ${flexScheme}`) : 'ECDSA', flexScheme };
+  }
+  return {};
 }
 
 function blockSummary(b) {
@@ -1039,6 +1431,7 @@ function blockSummary(b) {
     baseFee: BigInt(b.baseFeePerGas ?? 0),
     frameTxCount: b.transactions.filter((t) => Number(t.type) === 6).length,
     gasLimit: BigInt(b.gasLimit),
+    pqTxCount: b.transactions.filter((t) => PQ_TX_TYPES.includes(Number(t.type))).length,
     gasUsed: BigInt(b.gasUsed),
     hash: b.hash,
     miner: b.miner,
@@ -1051,6 +1444,7 @@ function blockSummary(b) {
 function involves(t, address) {
   const s = summarize(t, null);
   if (s.from === address || s.to === address) return true;
+  if ((t.calls ?? []).flat().some((c) => c.to?.toLowerCase() === address)) return true;
   return (decodedCache.get(s.hash)?.frames ?? []).some((f) => f.target === address);
 }
 

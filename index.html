@@ -114,13 +114,19 @@
 </head>
 <body>
 <header>
-  <a class="logo" href="#/"><span class="logo-mark">F</span>Frame Scan<small>EIP-8141 · local devnet</small></a>
+  <a class="logo" href="#/"><span class="logo-mark">F</span>Frame Scan<small id="mode">EIP-8141 · local devnet</small></a>
   <form id="search"><input id="q" placeholder="Search by tx hash / address / block number" autocomplete="off" /></form>
   <div class="net"><span class="dot"></span><span id="net">connecting…</span></div>
 </header>
 <main id="app"><div class="empty">Loading…</div></main>
 <script>
 const MODE_COLORS = { DEFAULT: 'var(--default)', VERIFY: 'var(--verify)', SENDER: 'var(--sender)', PROOF: 'var(--proof)' };
+// How the devnet supports PQ accounts (server PQ_MODES): header subtitle, home stat and block pill.
+const PQ_MODES = {
+  base: { block: '0x79', stat: 'Base transactions (0x79)', subtitle: 'Base EIP-8130 · local devnet' },
+  frame: { block: 'frame', stat: 'Frame transactions (0x06)', subtitle: 'EIP-8141 · local devnet' },
+  monad: { block: '0x40', stat: 'Monad transactions (0x40)', subtitle: 'Monad 0x40 · local devnet' },
+};
 const $app = document.getElementById('app');
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 const short = (h, n = 6) => (h && h.length > 2 * n + 4 ? `${h.slice(0, n + 2)}…${h.slice(-n)}` : h ?? '');
@@ -131,7 +137,7 @@ const ago = (ts) => { if (!ts) return ''; const s = Math.max(0, Math.floor(Date.
 const addr = (a, label) => a ? `<a class="mono" href="#/address/${a}" title="${a}">${label ? `${esc(label)} <span class="muted">${short(a, 4)}</span>` : short(a)}</a>` : '<span class="muted">—</span>';
 const txLink = (h, n = 8) => `<a class="mono" href="#/tx/${h}" title="${h}">${short(h, n)}</a>`;
 const blockLink = (n) => n == null ? '<span class="muted">pending</span>' : `<a href="#/block/${n}">#${num(n)}</a>`;
-const typePill = (t) => t === 6 ? '<span class="pill t6">◆ Frame 0x06</span>' : `<span class="pill tx">Type ${t}</span>`;
+const typePill = (t) => t === 6 ? '<span class="pill t6">◆ Frame 0x06</span>' : t === 0x79 ? '<span class="pill t6">Base EIP-8130 0x79</span>' : t === 0x40 ? '<span class="pill t6">Monad 0x40</span>' : `<span class="pill tx">Type ${t}</span>`;
 const modeDots = (modes) => `<span class="modes" title="${modes.join(' → ')}">${modes.map((m) => `<i style="background:${MODE_COLORS[m]}"></i>`).join('')}</span>`;
 const statusPill = (s) => s === 1 ? '<span class="pill ok">✓ Success</span>' : s === 2 ? '<span class="pill skip">↷ Skipped</span>' : s === 0 ? '<span class="pill bad">✕ Failed</span>' : '<span class="pill tx">Pending</span>';
 const ecdsaPill = '<span class="pill bad" title="The account code is the EIP-7851 0xef0101 delegation indicator: ECDSA-signed txs and 7702 authorizations from it are invalid">🔒 ECDSA disabled</span>';
@@ -139,6 +145,8 @@ const disableText = () => 'ECDSA disabled — EIP-7851 0xef0101 delegation indic
 const callText = (d) => d ? `<span class="pill tx">${esc(d.signature.replace(/\(.+\)$/, '(…)'))}</span>${d.args.length ? `<div class="mono muted" style="margin:4px 0 0 12px">${d.args.map(esc).join('<br/>')}</div>` : ''}` : '';
 const KEYSTORE = '0x813012bd8d971928475235bbac6f0488c4a100ac';
 const keyPill = '<span class="pill t6">🔑 Keystore</span>';
+const ecdsaRevokedPill = '<span class="pill bad" title="The Keystore revoked the account’s default ECDSA key: the node rejects its ECDSA-signed transactions">🔒 ECDSA revoked</span>';
+const authChip = (t) => t.authName ? `<span class="keychip ${t.authName === 'ECDSA' ? 'ecdsa' : 'pq'}"><i>${t.authName === 'ECDSA' ? '🔑' : '🛡'}</i>${esc(t.authName)}</span>` : '';
 
 // Keystore building blocks: key chips, scope badges, change rows and cards.
 const algoShort = (n) => (n ?? '').replace(/ \(.*\)$/, '');
@@ -169,7 +177,7 @@ function batchCard(b) {
     <div class="ks-meta">
       <div><div class="k">Account</div>${addr(b.account)}</div>
       <div><div class="k">Signed by</div>${keyChip({ algorithmName: b.signerName, isSelf: b.signerName === 'ECDSA' })} <span class="muted">${num(b.signatureSize)} B</span></div>
-      <div><div class="k">Applied to</div>the account’s own storage <span class="muted">DELEGATECALL</span> ${addr(KEYSTORE, 'EIP-8130 Keystore')}</div>
+      <div><div class="k">Applied to</div>${b.storage === 'keystore' ? `${addr(KEYSTORE, 'EIP-8130 Keystore')} storage <span class="muted">keyed by account</span>` : `the account’s own storage <span class="muted">DELEGATECALL</span> ${addr(KEYSTORE, 'EIP-8130 Keystore')}`}</div>
     </div>
     ${b.changes.map((c) => changeRow(c)).join('')}
   </div>`;
@@ -205,6 +213,10 @@ function ecdsaBanner(e, from) {
 }
 function keystoreBanner(k, t) {
   if (!k || t.ecdsa.disabledInTx) return '';
+  const selfRevoked = k.revoked.find((r) => r.isSelf);
+  if (t.pqMode === 'base' && selfRevoked) {
+    return `<div class="card" style="margin-top:14px;border-color:#7f1d1d">${ecdsaRevokedPill} <b>This transaction revoked the ECDSA key of ${addr(selfRevoked.account)} in the Keystore</b><div class="muted" style="margin-top:6px">The <span class="mono">RevokeActor</span> change removed the account’s self actor and set <span class="mono">FLAG_REVOKE_DEFAULT_EOA</span> in its Keystore account state. From now on the node rejects ECDSA-signed transactions from this account (types 0–4 and k1-authenticated 0x79), and only its post-quantum actors can authenticate Base transactions.</div></div>`;
+  }
   if (k.created.length) {
     return k.created.map((c) => {
       const keys = k.authorized.filter((a) => a.account === c.account);
@@ -213,7 +225,7 @@ function keystoreBanner(k, t) {
   }
   if (t.type !== 6 && k.authorized.length && !k.revoked.length) {
     const a = k.authorized[0];
-    return `<div class="card" style="margin-top:14px;border-color:#4c3a99"><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">${keyPill} <b>Upgraded ${addr(a.account)} to post-quantum</b> <span class="muted">added</span> ${k.authorized.map((x) => `${keyChip(x)} ${scopeBadge(x)}`).join(' ')}</div><div class="muted" style="margin-top:8px">ECDSA was kept: it stays an admin actor in the account’s Keystore storage and still controls the account at the protocol level. Frame transactions are validated with the post-quantum key.</div></div>`;
+    return `<div class="card" style="margin-top:14px;border-color:#4c3a99"><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">${keyPill} <b>Upgraded ${addr(a.account)} to post-quantum</b> <span class="muted">added</span> ${k.authorized.map((x) => `${keyChip(x)} ${scopeBadge(x)}`).join(' ')}</div><div class="muted" style="margin-top:8px">${t.pqMode === 'base' ? 'ECDSA was kept: it stays an admin actor of the account in the Keystore and can still sign transactions. Base transactions (0x79) can now be authenticated with the post-quantum key.' : 'ECDSA was kept: it stays an admin actor in the account’s Keystore storage and still controls the account at the protocol level. Frame transactions are validated with the post-quantum key.'}</div></div>`;
   }
   return '';
 }
@@ -228,26 +240,27 @@ async function api(path) {
 
 function txTable(txs) {
   if (!txs.length) return '<div class="empty">No transactions</div>';
-  return `<table><thead><tr><th>Tx hash</th><th>Type</th><th>Frames</th><th>Block</th><th>From</th><th>To</th><th style="text-align:right">Value</th></tr></thead><tbody>
-    ${txs.map((t) => `<tr><td>${txLink(t.hash)}</td><td>${typePill(t.type)}</td><td>${t.type === 6 ? `${modeDots(t.frameModes)} <span class="muted">${t.frameCount}</span>` : '<span class="muted">—</span>'}</td><td>${blockLink(t.blockNumber)} <span class="muted">${ago(t.timestamp)}</span></td><td>${addr(t.from, t.fromLabel)}</td><td>${addr(t.to, t.toLabel)}</td><td class="mono" style="text-align:right">${eth(t.value)} ETH</td></tr>`).join('')}
+  return `<table><thead><tr><th>Tx hash</th><th>Type</th><th>Frames / auth</th><th>Block</th><th>From</th><th>To</th><th style="text-align:right">Value</th></tr></thead><tbody>
+    ${txs.map((t) => `<tr><td>${txLink(t.hash)}</td><td>${typePill(t.type)}</td><td>${t.type === 6 ? `${modeDots(t.frameModes)} <span class="muted">${t.frameCount}</span>` : t.authName ? `${authChip(t)}${t.callCount > 1 ? ` <span class="muted">${t.callCount} calls</span>` : ''}` : '<span class="muted">—</span>'}</td><td>${blockLink(t.blockNumber)} <span class="muted">${ago(t.timestamp)}</span></td><td>${addr(t.from, t.fromLabel)}</td><td>${addr(t.to, t.toLabel)}</td><td class="mono" style="text-align:right">${eth(t.value)} ETH</td></tr>`).join('')}
   </tbody></table>`;
 }
 
 async function home() {
   const d = await api('home');
+  const m = PQ_MODES[d.pqMode] ?? PQ_MODES.frame;
   document.getElementById('net').textContent = `chain ${d.chainId} · ${d.rpc}`;
   return `
     <div class="grid stats">
       <div class="card stat"><div class="k">Latest block</div><div class="v">#${num(d.latest)}</div></div>
       <div class="card stat"><div class="k">Transactions</div><div class="v">${num(d.txCount)}</div></div>
-      <div class="card stat"><div class="k">Frame transactions (0x06)</div><div class="v" style="color:#c4b5fd">${num(d.frameTxCount)}</div></div>
+      <div class="card stat"><div class="k">${m.stat}</div><div class="v" style="color:#c4b5fd">${num(d.pqTxCount)}</div></div>
       <div class="card stat"><div class="k">Chain ID</div><div class="v">${d.chainId}</div></div>
     </div>
     <h2>Latest transactions</h2>
     <div class="card" style="padding:4px 8px">${txTable(d.txs)}</div>
     <h2>Recent blocks with transactions</h2>
     <div class="card" style="padding:4px 8px"><table><thead><tr><th>Block</th><th>Age</th><th>Txs</th><th>Gas used</th><th>Base fee</th><th>Hash</th></tr></thead><tbody>
-      ${d.recentBlocks.map((b) => `<tr><td>${blockLink(b.number)}</td><td class="muted">${ago(b.timestamp)}</td><td>${b.txCount}${b.frameTxCount ? ` <span class="pill t6">${b.frameTxCount} frame</span>` : ''}</td><td class="mono">${num(b.gasUsed)}</td><td class="mono">${gwei(b.baseFee)}</td><td class="mono muted">${short(b.hash)}</td></tr>`).join('')}
+      ${d.recentBlocks.map((b) => `<tr><td>${blockLink(b.number)}</td><td class="muted">${ago(b.timestamp)}</td><td>${b.txCount}${b.pqTxCount ? ` <span class="pill t6">${b.pqTxCount} ${m.block}</span>` : ''}</td><td class="mono">${num(b.gasUsed)}</td><td class="mono">${gwei(b.baseFee)}</td><td class="mono muted">${short(b.hash)}</td></tr>`).join('')}
     </tbody></table></div>`;
 }
 
@@ -272,7 +285,8 @@ async function address(a) {
   const p = d.proxy;
   const pv = d.protocolVerifier;
   const kind = pv ? '<span class="pill t6">Protocol verifier</span>' : d.isPQAccount || k?.pqActors ? '<span class="pill t6">◆ Post-quantum account</span>' : g ? '<span class="pill tx">EIP-7702 account</span>' : d.codeSize ? '<span class="pill tx">Contract</span>' : '<span class="pill tx">Account</span>';
-  const origin = k?.created ? `<span class="pill tx">Deployed PQ account</span>` : g ? `<span class="pill tx">${g.ecdsaDisabled ? 'EIP-7851 EOA' : 'EIP-7702 EOA'}</span>` : '';
+  const origin = k?.created ? `<span class="pill tx">Deployed PQ account</span>` : g ? `<span class="pill tx">${g.ecdsaDisabled ? 'EIP-7851 EOA' : 'EIP-7702 EOA'}</span>` : d.monadAccount ? '<span class="pill tx">FLEX_AUTH account</span>' : '';
+  const baseRevoked = d.pqMode === 'base' && k?.ecdsaRevoked;
   const keyCard = (x) => `<div class="card key ${x.live ? 'live' : 'dead'}">
       <div class="top">${keyChip(x)}${x.live ? '<span class="pill ok">● Active</span>' : '<span class="pill bad">Revoked</span>'}</div>
       <div class="row"><span>Permission</span><span>${x.live ? scopeBadge(x) : '<span class="muted">—</span>'}</span></div>
@@ -282,7 +296,7 @@ async function address(a) {
       ${x.revokedIn ? `<div class="row"><span>Removed</span><span>${txLink(x.revokedIn.hash, 5)} <span class="muted">${blockLink(x.revokedIn.blockNumber)}</span></span></div>` : ''}
     </div>`;
   const keystore = k ? `<h2>Keys · EIP-8130 Keystore</h2>
-      <div class="muted" style="margin:-4px 0 12px">Held in the account’s own storage, managed by DELEGATECALLing the canonical ${addr(KEYSTORE, 'Keystore')} code. ${k.created ? `Account deployed in ${txLink(k.created.hash, 5)} via the deterministic deployer.` : ''}${k.locked ? ' <span class="pill bad">locked</span>' : ''}</div>
+      <div class="muted" style="margin:-4px 0 12px">${k.storage === 'keystore' ? `Held in the ${addr(KEYSTORE, 'Keystore')}’s storage, keyed by account; Base transactions (0x79) authenticate against it.` : `Held in the account’s own storage, managed by DELEGATECALLing the canonical ${addr(KEYSTORE, 'Keystore')} code.`} ${k.created ? `Account deployed in ${txLink(k.created.hash, 5)} via the deterministic deployer.` : ''}${k.locked ? ' <span class="pill bad">locked</span>' : ''}</div>
       <div class="keys">${k.actors.map(keyCard).join('')}</div>` : '';
   const proxy = p ? `<h2>Account code</h2><div class="card kv">
       <div class="k">ERC-1167 proxy to</div><div class="v">${addr(p.implementation, p.implementationLabel)} <span class="muted">validates exactly like an upgraded EOA</span></div>
@@ -290,16 +304,23 @@ async function address(a) {
   const delegation = g ? `<h2>${g.ecdsaDisabled ? 'Delegation · ECDSA disabled (EIP-7851)' : 'EIP-7702 delegation'}</h2><div class="card kv">
       <div class="k">Delegate</div><div class="v">${addr(g.delegate, g.delegateLabel)}</div>
       <div class="k">Code</div><div class="v mono">${g.prefix}<span class="muted">‖</span>${g.delegate.slice(2)} <span class="muted">${g.ecdsaDisabled ? '(EIP-7851 0xef0101: executes like 0xef0100, ECDSA disabled)' : '(EIP-7702)'}</span></div>
-      <div class="k">ECDSA (protocol)</div><div class="v">${g.ecdsaDisabled ? `${ecdsaPill} ${disableText(g)}${g.disabledAt ? ` <span class="muted">in</span> ${txLink(g.disabledAt.hash)} <span class="muted">block</span> ${blockLink(g.disabledAt.blockNumber)}` : ''}<div class="muted" style="margin-top:4px">ECDSA-signed transactions from this account are rejected by the node, so they never appear here. Its 7702 authorizations are skipped.</div>` : '<span class="pill bad">active</span> <span class="muted">the original key can still sign transactions and new 7702 authorizations</span>'}</div>
-      ${k ? `<div class="k">ECDSA (Keystore)</div><div class="v">${k.ecdsaActorLive ? '<span class="pill bad">admin actor</span> <span class="muted">can still sign Keystore changes and ERC-1271 signatures</span>' : '<span class="pill ok">revoked</span>'}</div>` : ''}
+      <div class="k">ECDSA (protocol)</div><div class="v">${baseRevoked ? `${ecdsaRevokedPill} <span class="muted">the Keystore revoked the default ECDSA key (FLAG_REVOKE_DEFAULT_EOA): the node rejects ECDSA-signed transactions from this account (types 0–4 and k1-authenticated 0x79), so they never appear here</span>` : g.ecdsaDisabled ? `${ecdsaPill} ${disableText(g)}${g.disabledAt ? ` <span class="muted">in</span> ${txLink(g.disabledAt.hash)} <span class="muted">block</span> ${blockLink(g.disabledAt.blockNumber)}` : ''}<div class="muted" style="margin-top:4px">ECDSA-signed transactions from this account are rejected by the node, so they never appear here. Its 7702 authorizations are skipped.</div>` : '<span class="pill bad">active</span> <span class="muted">the original key can still sign transactions and new 7702 authorizations</span>'}</div>
+      ${k && !baseRevoked ? `<div class="k">ECDSA (Keystore)</div><div class="v">${k.ecdsaActorLive ? '<span class="pill bad">admin actor</span> <span class="muted">can still sign Keystore changes and ERC-1271 signatures</span>' : '<span class="pill ok">revoked</span>'}</div>` : ''}
     </div>` : '';
+  const ma = d.monadAccount;
+  const monad = ma ? `<h2>FLEX_AUTH key · Monad</h2><div class="card kv">
+      <div class="k">Scheme</div><div class="v"><span class="pill ok">${esc(ma.schemeName ?? `scheme ${ma.scheme}`)}</span> <span class="muted">scheme ID ${ma.scheme}</span></div>
+      <div class="k">Public key</div><div class="v mono">${num(ma.publicKeySize)} B <span class="muted">from the latest FLEX_AUTH tx</span> ${txLink(ma.hash, 5)} <span class="muted">(${ma.flexTxCount} sent)</span></div>
+      <div class="k">Address</div><div class="v mono">${ma.derivedAddress} ${ma.derivedAddressMatches ? '<span class="pill ok">= keccak256(scheme ‖ pk)[12:]</span>' : '<span class="pill bad">≠ keccak256(scheme ‖ pk)[12:]</span>'}</div>
+      <div class="k">Key registry</div><div class="v muted">none: the key is bound to the address by derivation, there is no Keystore or account code</div>
+    </div><details><summary>Public key (${num(ma.publicKeySize)} bytes)</summary><div class="bytes pk">${ma.publicKey}</div></details>` : '';
   const verifier = pv ? `<h2>EIP-8141 protocol verifier</h2><div class="card kv">
       <div class="k">Algorithm</div><div class="v"><span class="pill ok">${esc(pv.name)}</span>${pv.poc ? ' <span class="pill skip">PoC, not in EIP-8141</span>' : ''}</div>
       <div class="k">Claim key</div><div class="v">${esc(pv.keyText)}</div>
       <div class="k">Gas</div><div class="v mono">${num(pv.gas)} <span class="muted">(PROOF frame execution limit ≥ ${num(pv.gas + 100)})</span></div>
       <div class="k">Usage</div><div class="v muted">Target of PROOF frames only: proves the claim (verifier, key, msg) for HASCLAIM; any other call halts.</div>
     </div>` : '';
-  return `<h1>${kind} ${origin} ${esc(d.label ?? 'Address')} ${g?.ecdsaDisabled ? ecdsaPill : ''}</h1>
+  return `<h1>${kind} ${origin} ${esc(d.label ?? 'Address')} ${g?.ecdsaDisabled ? ecdsaPill : ''}${baseRevoked ? ecdsaRevokedPill : ''}</h1>
     <div class="sub">${d.address}${copy(d.address)}</div>
     <div class="grid stats" style="margin-top:18px">
       <div class="card stat"><div class="k">Balance</div><div class="v" title="${eth(d.balance)} ETH">${(+eth(d.balance)).toLocaleString(undefined, { maximumFractionDigits: 6 })} <small class="muted">ETH</small></div></div>
@@ -307,7 +328,7 @@ async function address(a) {
       <div class="card stat"><div class="k">Code</div><div class="v">${d.codeSize ? `${num(d.codeSize)} B` : 'none'}</div></div>
       <div class="card stat"><div class="k">Transactions</div><div class="v">${d.txs.length}</div></div>
     </div>
-    ${verifier}${delegation}${proxy}${keystore}
+    ${verifier}${delegation}${proxy}${monad}${keystore}
     <h2>Transactions</h2><div class="card" style="padding:4px 8px">${txTable(d.txs)}</div>
     ${d.codeSize ? `<h2>Runtime code</h2><details><summary>${num(d.codeSize)} bytes</summary><div class="bytes">${d.code}</div></details>` : ''}`;
 }
@@ -424,6 +445,7 @@ async function tx(hash) {
       <div class="k">Raw size</div><div class="v mono">${num(t.rawSize)} bytes</div>
     </div>`;
   const banner = ecdsaBanner(t.ecdsa, t.from) + keystoreBanner(t.keystoreChanges, t);
+  if (t.type === 0x79 || t.type === 0x40) return pqTx(t, head, overview, banner);
   if (t.type !== 6) {
     const sig = t.ecdsaSignature ? `<h2>Signature</h2>${ecdsaCard(t.ecdsaSignature, t)}` : '';
     const auths = t.authorizations.length ? `<h2>Authorization list (EIP-7702)</h2><div class="grid">${t.authorizations.map((a, i) => authorizationCard(a, i, t)).join('')}</div>` : '';
@@ -488,6 +510,133 @@ async function tx(hash) {
     <h2>Raw transaction</h2><details><summary>${num(t.rawSize)} bytes · 0x06 ‖ rlp([chain_id, nonce_keys, nonce, sender, frames, [max_fee, max_priority_fee_per_gas], blob_hashes])</summary><div class="bytes">${t.raw}</div></details>`;
 }
 
+// Sender auth of a Base (0x79) or Monad (0x40) transaction: authenticator / scheme, public key and signature.
+function senderAuthCard(t) {
+  const a = t.senderAuth;
+  const base = t.type === 0x79;
+  if (a.kind === 'invalid' || a.kind === 'unknown' || a.kind === 'none') {
+    return `<div class="card"><div class="frame-head"><span class="idx">SENDER AUTH</span><span class="pill bad">${esc(a.error ?? 'no sender authentication')}</span>${a.authenticator ? addr(a.authenticator, a.authenticatorLabel) : ''}</div></div>`;
+  }
+  const ecdsa = a.kind === 'k1' || a.kind === 'ecdsa';
+  const head = `<div class="frame-head"><span class="idx">${base ? 'SENDER_AUTH' : a.kind === 'flex' ? 'FLEX_AUTH' : 'SIGNATURE'}</span>${algoPill(a)}${verifyPill(a)}<span class="muted">${base ? `${num(a.size)} B sender_auth` : a.kind === 'flex' ? `${num(a.publicKeySize + a.signatureSize)} B key + signature` : '65 B · yParity, r, s'}</span></div>`;
+  const parts = [
+    ...(base ? [{ c: 'var(--warn)', name: 'authenticator', size: 20 }] : a.kind === 'flex' ? [{ c: 'var(--warn)', name: 'scheme', size: 1 }] : []),
+    ...(ecdsa ? [{ c: 'var(--accent2)', name: 'r', size: 32 }, { c: 'var(--accent)', name: 's', size: 32 }, { c: 'var(--warn)', name: base ? 'v' : 'yParity', size: 1 }] : [{ c: 'var(--accent2)', name: 'public key', size: a.publicKeySize }, { c: 'var(--accent)', name: 'signature', size: a.signatureSize }]),
+  ];
+  const total = parts.reduce((sum, x) => sum + x.size, 0);
+  const sigmap = `<div class="sigmap">${parts.map((x) => `<div style="flex:${Math.max(x.size, total / 6)};background:${x.c}">${esc(x.name)} · ${num(x.size)} B</div>`).join('')}</div>`;
+  const rows = [];
+  if (base) rows.push(`<div class="k">Authenticator</div><div class="v">${addr(a.authenticator, a.authenticatorLabel)} <span class="mono muted">${a.authenticator}</span>${a.kind === 'k1' ? ' <span class="muted">native secp256k1 (address 1)</span>' : ''}</div>`);
+  if (a.kind === 'flex') rows.push(`<div class="k">Scheme</div><div class="v mono">${a.scheme} <span class="muted">${esc(a.algorithm ?? 'unknown scheme')}</span></div>`);
+  rows.push(`<div class="k">Signing hash</div><div class="v mono">${t.signingHash} <span class="muted">keccak256(${esc(t.signingPayload)}), recomputed from the raw bytes (${num(t.signingPayloadSize)} B)</span></div>`);
+  if (ecdsa) {
+    rows.push(
+      `<div class="k">${base ? 'v' : 'yParity'}</div><div class="v mono">${base ? `${a.v} <span class="muted">(27 + yParity)</span>` : a.yParity}</div>`,
+      `<div class="k">r</div><div class="v mono">${a.r}</div>`,
+      `<div class="k">s</div><div class="v mono">${a.s} ${a.lowS ? '<span class="pill ok">low-s</span>' : '<span class="pill bad">high-s</span>'}</div>`,
+      `<div class="k">Recovered signer</div><div class="v">${a.recovered ? addr(a.recovered, t.fromLabel) : `<span class="pill bad">recovery failed</span> <span class="muted">${esc(a.recoveryError)}</span>`} ${a.verifies ? `<span class="pill ok">= ${base ? 'sender' : 'from'}</span>` : `<span class="pill bad">≠ ${base ? 'sender' : 'from'}</span>`}</div>`,
+    );
+  } else {
+    rows.push(
+      `<div class="k">Public key</div><div class="v mono">${num(a.publicKeySize)} B ${a.publicKeySize === a.expectedPublicKeySize ? '<span class="pill ok">expected size</span>' : `<span class="pill bad">expected ${num(a.expectedPublicKeySize)} B</span>`}</div>`,
+      `<div class="k">Signature</div><div class="v mono">${num(a.signatureSize)} B ${a.signatureSize === a.expectedSignatureSize ? '<span class="pill ok">expected size</span>' : `<span class="pill bad">expected ${num(a.expectedSignatureSize)} B</span>`}</div>`,
+      `<div class="k">Negative control</div><div class="v">${a.tamperedVerifies === false ? '<span class="pill ok">✓ rejects tampered msg</span>' : a.tamperedVerifies === null ? '<span class="pill skip">not run</span>' : '<span class="pill bad">✕ accepts tampered msg</span>'} <span class="muted">1 bit of the signing hash flipped</span></div>`,
+    );
+  }
+  rows.push(`<div class="k">Local verification</div><div class="v">${verifyPill(a)} <span class="muted">${esc(a.localVerifier ?? '')}${ecdsa ? ' public key recovery · address = keccak256(public key)[12:]' : ' over the signing hash we recompute'}</span></div>`);
+  if (a.kind === 'flex') {
+    rows.push(`<div class="k">Derived address</div><div class="v">${addr(a.derivedAddress)} ${a.derivedMatchesSender ? '<span class="pill ok">= SENDER</span>' : '<span class="pill bad">≠ SENDER</span>'} ${a.derivedMatchesFrom ? '<span class="pill ok">= from</span>' : '<span class="pill bad">≠ from</span>'} <span class="muted">keccak256(scheme_id ‖ pk)[12:]</span></div>`);
+  }
+  if (base) {
+    const x = a.actor;
+    rows.push(
+      `<div class="k">Actor ID</div><div class="v mono">${a.actorId} <span class="muted">${a.kind === 'k1' ? 'self actor, pad32(sender)' : 'keccak256(public key)'}</span></div>`,
+      `<div class="k">Keystore actor</div><div class="v">${x?.live ? `<span class="pill ok">live</span> ${esc(x.scopeName ?? '')}` : '<span class="pill bad">not a live actor</span>'} ${a.actorAuthenticatorMatches ? '<span class="pill ok">authenticator matches</span>' : ''} <span class="muted">${addr(KEYSTORE, 'Keystore')} storage, current state</span></div>`,
+      `<div class="k">On-chain path</div><div class="v muted">${esc(a.onChainPath ?? '')}</div>`,
+    );
+  }
+  return `<div class="card">${head}${sigmap}<div class="kv">${rows.join('')}</div>
+    ${a.publicKey ? `<details><summary>Public key (${num(a.publicKeySize)} bytes)</summary><div class="bytes pk">${a.publicKey}</div></details>` : ''}
+    ${a.signature ? `<details><summary>Signature (${num(a.signatureSize)} bytes)</summary><div class="bytes sig">${a.signature}</div></details>` : ''}
+  </div>`;
+}
+
+function callsTable(calls) {
+  return `<table><thead><tr><th>Call</th><th>Target</th><th style="text-align:right">Value</th><th>Data</th></tr></thead><tbody>
+    ${calls.map((c) => `<tr><td class="mono">${c.phase != null ? `${c.phase}.${c.index}` : '0'}<div class="muted" style="font-family:inherit">${esc(c.describe)}</div></td><td>${addr(c.to, c.toLabel)}</td><td class="mono" style="text-align:right">${eth(c.value)} ETH</td><td class="mono">${c.dataDecoded ? `${callText(c.dataDecoded)}<br/>` : ''}${c.dataSize ? `<span class="muted">${num(c.dataSize)} B</span>` : '<span class="muted">empty</span>'}</td></tr>`).join('')}
+  </tbody></table>`;
+}
+
+// Base EIP-8130 (0x79) and Monad (0x40) transactions.
+function pqTx(t, head, overview, banner) {
+  const base = t.type === 0x79;
+  const a = t.senderAuth;
+  const checks = `<div class="checks">
+    ${check(t.receiptStatus === 1, 'Included & succeeded', `block #${t.blockNumber}`)}
+    ${check(a.verifies, `${esc(a.algorithm ?? 'Sender auth')} signature valid`, a.kind === 'k1' || a.kind === 'ecdsa' ? `recovered ${short(a.recovered ?? '', 4)} with ${esc(a.localVerifier)} over the signing hash we recompute from raw bytes` : `verified independently with ${esc(a.localVerifier ?? 'no local verifier')} over the signing hash we recompute from raw bytes; a 1-bit tampered hash ${a.tamperedVerifies === false ? 'is rejected' : 'is NOT rejected'}`)}
+    ${base && a.actorId ? check(a.kind === 'k1' ? (a.actor?.live ? true : null) : a.actorAuthenticatorMatches, 'Key is a Keystore actor', a.kind === 'k1' ? (a.actor?.live ? 'the self actor is live (default ECDSA key, current state)' : 'the self actor has since been revoked by the Keystore (current state)') : a.actor?.live ? `Keystore _actors[${short(a.actorId, 4)}][sender] → ${esc(a.actor.authenticatorLabel ?? a.actor.authenticator)}, scope ${esc(a.actor.scopeName)} (current state)` : 'keccak256(pk) is not a live actor of the sender (current state)') : ''}
+    ${a.kind === 'flex' ? check(a.derivedMatchesSender && a.derivedMatchesFrom, 'Key ↔ sender', `keccak256(scheme ${a.scheme} ‖ pk)[12:] = ${short(a.derivedAddress, 4)} = SENDER = from`) : ''}
+    ${check(t.checks.senderMatchesFrom, 'Sender = from', base ? 'the tx’s sender field equals the node’s from' : 'SENDER / the recovered signer equals the node’s from')}
+    ${check(base ? t.checks.reencodeMatchesRaw : t.checks.canonicalMatchesRaw, 'Decoding is lossless', 'independent RLP decoder: re-encoding equals the raw bytes from the node')}
+    ${check(t.checks.hashMatches, 'Tx hash recomputed', base ? 'keccak256 of the raw tx equals the node’s tx hash' : 'keccak256(0x40 ‖ canonical body) equals the node’s tx hash')}
+    ${check(t.checks.nodeAgrees, 'Node agrees', 'our decoding of the raw bytes matches the node’s JSON fields')}
+  </div>`;
+
+  let fields;
+  let calls;
+  let gas = '';
+  if (base) {
+    const b = t.baseTx;
+    const flat = b.calls.flat();
+    fields = `<div class="card kv">
+      <div class="k">Chain ID</div><div class="v mono">${b.chainId}</div>
+      <div class="k">Sender</div><div class="v">${b.sender ? addr(b.sender, t.fromLabel) : '<span class="muted">empty</span>'}</div>
+      <div class="k">Nonce key / sequence</div><div class="v mono">${b.nonceKey} / ${b.nonceSequence}</div>
+      <div class="k">Valid after / before</div><div class="v mono">${b.validAfter === '0' ? '<span class="muted">open</span>' : b.validAfter} / ${b.validBefore === '0' ? '<span class="muted">open</span>' : b.validBefore}</div>
+      <div class="k">Payer</div><div class="v">${b.payer === '0x' ? '<span class="muted">empty → self-paid</span>' : addr(b.payer)}${b.payerAuthSize ? ` <span class="muted">payer_auth ${num(b.payerAuthSize)} B</span>` : ''}</div>
+      <div class="k">Account changes</div><div class="v mono">${t.accountChanges.length || '<span class="muted">none</span>'}</div>
+      <div class="k">Metadata</div><div class="v mono">${b.metadata === '0x' ? '<span class="muted">empty</span>' : esc(b.metadata)}</div>
+      <div class="k">sender_auth</div><div class="v mono">${num(b.senderAuthSize)} B <span class="muted">authenticator ‖ data, see below</span></div>
+    </div>`;
+    calls = `<h2>Calls (${flat.length} in ${b.calls.length} phase${b.calls.length === 1 ? '' : 's'})</h2><div class="card" style="padding:4px 8px">${callsTable(flat)}</div>
+      ${flat.filter((c) => c.dataDecoded?.keystoreChanges).map((c) => `<h2>Call ${c.phase}.${c.index} · Keystore change batch</h2>${batchCard(c.dataDecoded.keystoreChanges)}`).join('')}`;
+    const g = t.intrinsicGas;
+    gas = `<h2>Intrinsic gas</h2><div class="card kv">
+      <div class="k">Base</div><div class="v mono">${num(g.base)}</div>
+      <div class="k">Payload</div><div class="v mono">${num(g.payload)} <span class="muted">4/16 per zero/non-zero byte of rlp(account_changes) ‖ rlp(calls) ‖ rlp(metadata), ${num(g.payloadSize)} B</span></div>
+      <div class="k">First call</div><div class="v mono">${num(g.firstCall)} <span class="muted">${g.firstCall === '0' ? 'first call targets the sender' : 'first call targets another account'}</span></div>
+      <div class="k">Value transfers</div><div class="v mono">${num(g.valueTransfers)}</div>
+      <div class="k">Static intrinsic</div><div class="v mono">${num(g.static)}</div>
+      <div class="k">sender_auth</div><div class="v mono">${g.authCost != null ? num(g.authCost) : '<span class="muted">measured</span>'} <span class="muted">${esc(g.authCostText)}</span></div>
+      <div class="k">Gas used / limit</div><div class="v mono">${num(t.gasUsed)} / ${num(t.gasLimit)}</div>
+    </div>`;
+  } else {
+    const m = t.monadTx;
+    fields = `<div class="card kv">
+      <div class="k">Chain ID</div><div class="v mono">${m.chainId}</div>
+      <div class="k">Nonce</div><div class="v mono">${m.nonce ?? '<span class="muted">absent</span>'}</div>
+      <div class="k">SENDER</div><div class="v">${m.sender ? addr(m.sender, t.fromLabel) : '<span class="muted">absent (recovered from SIGNATURE)</span>'}</div>
+      <div class="k">Access list</div><div class="v mono">${m.accessList ? m.accessList.map((e) => `${addr(e.address)} <span class="muted">${e.storageKeys.length} keys</span>`).join('<br/>') : '<span class="muted">absent</span>'}</div>
+      <div class="k">Auxiliary list</div><div class="v muted">${m.hasAux ? 'present (empty), not part of the tx hash' : 'absent'}</div>
+    </div>
+    <h2>Features (${m.features.length})</h2><div class="card" style="padding:4px 8px"><table><thead><tr><th>Key</th><th>Feature</th><th style="text-align:right">Encoded size</th></tr></thead><tbody>
+      ${m.features.map((f) => `<tr><td class="mono">${f.keyHex}</td><td>${f.name ? `<span class="pill ${f.name === 'FLEX_AUTH' || f.name === 'SIGNATURE' ? 't6' : 'tx'}">${f.name}</span>` : '<span class="pill skip">unknown</span>'}</td><td class="mono" style="text-align:right">${num(f.size)} B</td></tr>`).join('')}
+    </tbody></table></div>`;
+    calls = m.call ? `<h2>Call</h2><div class="card" style="padding:4px 8px">${callsTable([m.call])}</div>` : '<h2>Call</h2><div class="empty">No CALL feature</div>';
+  }
+  const logs = t.logs.length ? `<h2>Events (${t.logs.length})</h2>${logsHtml(t.logs)}` : '';
+  const layout = base
+    ? '0x79 ‖ rlp([chain_id, sender, nonce_key, nonce_sequence, valid_after, valid_before, max_priority_fee_per_gas, max_fee_per_gas, gas_limit, account_changes, calls, metadata, payer, sender_auth, payer_auth])'
+    : '0x40 ‖ rlp([chain_id, [[key, value], …]])';
+  return `${head}${banner}
+    <h2>Checks</h2>${checks}
+    ${overview}
+    <h2>Sender authentication</h2>${senderAuthCard(t)}
+    <h2>${base ? 'Base transaction (EIP-8130)' : 'Monad transaction'}</h2>${fields}
+    ${calls}${gas}${logs}
+    <h2>Raw transaction</h2><details><summary>${num(t.rawSize)} bytes · ${esc(layout)}</summary><div class="bytes">${t.raw}</div></details>`;
+}
+
 async function route() {
   const [, page, arg] = location.hash.replace(/^#/, '').split('/');
   window.scrollTo(0, 0);
@@ -507,7 +656,10 @@ document.getElementById('search').addEventListener('submit', async (e) => {
 });
 if (location.pathname !== '/') history.replaceState(null, '', `/#${location.pathname}`);
 window.addEventListener('hashchange', route);
-api('home').then((d) => { document.getElementById('net').textContent = `chain ${d.chainId} · ${d.rpc}`; }).catch(() => {});
+api('home').then((d) => {
+  document.getElementById('net').textContent = `chain ${d.chainId} · ${d.rpc}`;
+  document.getElementById('mode').textContent = (PQ_MODES[d.pqMode] ?? PQ_MODES.frame).subtitle;
+}).catch(() => {});
 route();
 </script>
 </body>
