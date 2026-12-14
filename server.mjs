@@ -1,9 +1,8 @@
 // Frame Scan: a standalone local block explorer with EIP-8141 (type 0x06) support.
 // Decodes frame transactions from the node's raw bytes with its own RLP/EIP-8141 codec and checks the claims of their
-// PROOF frames (secp256k1, P-256, ML-DSA-44, SLH-DSA) independently. Shares no code with the wallet.
+// PROOF frames (secp256k1, leanSPHINCS, ML-DSA-44, SLH-DSA) independently. Shares no code with the wallet.
 //
 // Usage: npm start   → http://127.0.0.1:8780   (env: RPC, PORT, KEYSTORE, PQ_DELEGATOR)
-import { p256 } from '@noble/curves/nist.js';
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import { ml_dsa44 } from '@noble/post-quantum/ml-dsa.js';
@@ -46,7 +45,6 @@ const SCAN_DEPTH = 20_000;
 const DELEGATION_PREFIX = '0xef0100';
 const DELEGATION_PREFIX_ECDSA_DISABLED = '0xef0101';
 const SECP256K1_HALF_N = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
-const P256_HALF_N = p256.Point.CURVE().n >> 1n;
 // Signed fields of the typed transactions (all but y_parity, r, s).
 const TX_FIELDS = {
   1: 'chainId, nonce, gasPrice, gas, to, value, data, accessList',
@@ -54,7 +52,7 @@ const TX_FIELDS = {
   3: 'chainId, nonce, maxPriorityFeePerGas, maxFeePerGas, gas, to, value, data, accessList, maxFeePerBlobGas, blobVersionedHashes',
   4: 'chainId, nonce, maxPriorityFeePerGas, maxFeePerGas, gas, to, value, data, accessList, authorizationList',
 };
-// Data of the protocol default code's set-delegate SENDER frame (EIP-7851): selector ‖ delegate ‖ 12 zero bytes.
+// Data of the protocol default code's set-delegate SENDER frame (EIP-7851): selector ‖ delegate.
 const SET_DELEGATE_SELECTOR = '0xca5eb5e1';
 
 // EIP-8141 protocol verifiers: a PROOF frame targeting one proves the claim (verifier, key, msg) with its proof.
@@ -68,21 +66,13 @@ export const VERIFIERS = {
     verify: verifySecp256k1Claim,
     verifier: '@noble/curves secp256k1',
   },
-  '0x00000000000000000000000000000000000081a2': {
-    gas: 6900,
-    keyText: 'keccak256(qx ‖ qy)[12:], left-padded',
-    layout: () => [['r', 32], ['s', 32], ['qx', 32], ['qy', 32]],
-    name: 'P-256',
-    verify: verifyP256Claim,
-    verifier: '@noble/curves p256',
-  },
   '0x00000000000000000000000000000000000081a3': {
-    gas: 13200,
-    keyText: 'public key (PK.seed ‖ PK.root)',
-    layout: (n) => [['signature', n]],
+    gas: 21200,
+    keyText: 'keccak256(public key)',
+    layout: (n) => [['public key', 36], ['signature', n - 36]],
     name: 'leanSPHINCS',
     verify: verifyLeanSphincsClaim,
-    verifier: 'leanVM lean_sphincs at f26be5b1 (WebAssembly)',
+    verifier: 'leanVM lean_sphincs at c61a17c4 (WebAssembly)',
   },
   '0x00000000000000000000000000000000000081a4': {
     gas: 4500,
@@ -105,10 +95,11 @@ export const VERIFIERS = {
 };
 
 // EIP-8130 authenticators of PQ keys (PQClaimAuthenticator): each checks HASCLAIM(verifier, key, hash) for the 32-byte
-// claim key it is given and returns the actor ID, keccak256(key) or the key itself (ML-DSA, whose key is keccak256(pk)).
+// claim key it is given and returns the actor ID, keccak256(key) or the key itself (ML-DSA and leanSPHINCS, whose key is
+// keccak256(pk)).
 const AUTHENTICATORS = {
   '0xf891819cedf11cdeddaacb18651289e9a2e28739': { actorId: (key) => key, id: 1, verifier: '0x00000000000000000000000000000000000081a4' },
-  '0x5f18cfd4f8b334e606a4d537d91aa2631aa7ec0f': { actorId: (key) => hex(keccak_256(fromHex(key))), id: 2, verifier: '0x00000000000000000000000000000000000081a3' },
+  '0xc4a8ca7cd1cbf6252a9750d4a6697817cd7cbeb3': { actorId: (key) => key, id: 2, verifier: '0x00000000000000000000000000000000000081a3' },
   '0xc1b68904f30dfe493dc12ba660151eb08f7c833d': { actorId: (key) => hex(keccak_256(fromHex(key))), id: 3, verifier: '0x00000000000000000000000000000000000081a5' },
 };
 
@@ -150,7 +141,7 @@ const KNOWN = {
   [KEYSTORE]: 'EIP-8130 Keystore',
   [DETERMINISTIC_DEPLOYER]: 'Deterministic deployer',
   '0xf891819cedf11cdeddaacb18651289e9a2e28739': 'ML-DSA-44 Authenticator',
-  '0x5f18cfd4f8b334e606a4d537d91aa2631aa7ec0f': 'leanSPHINCS Authenticator',
+  '0xc4a8ca7cd1cbf6252a9750d4a6697817cd7cbeb3': 'leanSPHINCS Authenticator',
   '0xc1b68904f30dfe493dc12ba660151eb08f7c833d': 'SLH-DSA-SHA2-128s Authenticator',
   [PQ_FRAME_VALIDATOR]: 'PQ Frame Validator',
   [PQ_SET_SELF_DELEGATE]: 'PQ SetSelfDelegate',
@@ -857,7 +848,7 @@ async function analyzeProof(f, sender, signedHash) {
   };
   // Public keys carried in the proof rather than in the key.
   if (v && verifier.endsWith('81a4') && proof.length > 1312) entry.publicKey = hex(proof.subarray(0, 1312));
-  if (v && verifier.endsWith('81a2') && proof.length === 128) entry.publicKey = hex(proof.subarray(64));
+  if (v && verifier.endsWith('81a3') && proof.length > 36) entry.publicKey = hex(proof.subarray(0, 36));
   if (!v?.verify) return { ...entry, tamperedVerifies: null, verificationError: null, localVerifier: v?.verifier ?? null, verifies: null };
   const tampered = Uint8Array.from(message);
   tampered[0] ^= 1;
@@ -885,16 +876,6 @@ function verifySecp256k1Claim(key, msg, proof) {
   return address !== null && hex(key) === `0x${address.slice(2).padStart(64, '0')}`;
 }
 
-// 0x81a2: key = keccak256(qx ‖ qy)[12:] left-padded, proof = r ‖ s ‖ qx ‖ qy, low-s.
-function verifyP256Claim(key, msg, proof) {
-  if (proof.length !== 128) return false;
-  const s = toBigInt(proof.subarray(32, 64));
-  if (s > P256_HALF_N) return false;
-  const q = proof.subarray(64);
-  if (hex(key) !== `0x${'00'.repeat(12)}${hex(keccak_256(q).subarray(12)).slice(2)}`) return false;
-  return p256.verify(proof.subarray(0, 64), msg, new Uint8Array([4, ...q]), { lowS: true, prehash: false });
-}
-
 // 0x81a4 (PoC): key = keccak256(pk), proof = pk (1312) ‖ sig (2420), FIPS 204 with an empty context.
 function verifyMlDsaClaim(key, msg, proof) {
   if (proof.length !== 1312 + 2420) return false;
@@ -902,12 +883,17 @@ function verifyMlDsaClaim(key, msg, proof) {
   return hex(keccak_256(publicKey)) === hex(key) && ml_dsa44.verify(proof.subarray(1312), msg, publicKey);
 }
 
-// 0x81a3: key = pk (PK.seed ‖ PK.root), proof = signature, verified with the spec's reference crate built to WebAssembly
-// (lean-sphincs-verifier/build.sh).
+// 0x81a3: key = keccak256(pk), proof = pk (PK.seed ‖ PK.root) ‖ signature, msg zero-padded to the scheme's message size,
+// verified with the spec's reference crate built to WebAssembly (lean-sphincs-verifier/build.sh).
 function verifyLeanSphincsClaim(key, msg, proof) {
   const { exports: e } = getLeanSphincs();
-  if (key.length !== e.public_key_size() || msg.length !== 32 || proof.length !== e.signature_size()) return false;
-  const pointers = [key, msg, proof].map((bytes) => {
+  const publicKeySize = e.public_key_size();
+  if (msg.length !== 32 || proof.length !== publicKeySize + e.signature_size()) return false;
+  const publicKey = proof.subarray(0, publicKeySize);
+  if (hex(keccak_256(publicKey)) !== hex(key)) return false;
+  const message = new Uint8Array(e.message_size());
+  message.set(msg);
+  const pointers = [publicKey, message, proof.subarray(publicKeySize)].map((bytes) => {
     const pointer = e.alloc(bytes.length);
     new Uint8Array(e.memory.buffer).set(bytes, pointer);
     return [pointer, bytes.length];

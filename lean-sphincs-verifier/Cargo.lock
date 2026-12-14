@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "keccak256"
 version = "0.1.0"
-source = "git+https://github.com/leanEthereum/leanVM.git?rev=f26be5b12a353776deca4bd44c5834c9bc773691#f26be5b12a353776deca4bd44c5834c9bc773691"
+source = "git+https://github.com/leanEthereum/leanVM.git?rev=c61a17c4349fc810cb3715cf6d7ae71a871da365#c61a17c4349fc810cb3715cf6d7ae71a871da365"
 
 [[package]]
 name = "lean-sphincs-verifier"
@@ -17,7 +17,7 @@ dependencies = [
 [[package]]
 name = "lean_sphincs"
 version = "0.1.0"
-source = "git+https://github.com/leanEthereum/leanVM.git?rev=f26be5b12a353776deca4bd44c5834c9bc773691#f26be5b12a353776deca4bd44c5834c9bc773691"
+source = "git+https://github.com/leanEthereum/leanVM.git?rev=c61a17c4349fc810cb3715cf6d7ae71a871da365#c61a17c4349fc810cb3715cf6d7ae71a871da365"
 dependencies = [
  "keccak256",
 ]

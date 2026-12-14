@@ -26,13 +26,19 @@ pub extern "C" fn public_key_size() -> usize {
     PUB_KEY_SIZE
 }
 
+/// Message size in bytes.
+#[no_mangle]
+pub extern "C" fn message_size() -> usize {
+    MESSAGE_LEN
+}
+
 /// Signature size in bytes.
 #[no_mangle]
 pub extern "C" fn signature_size() -> usize {
     SIG_SIZE
 }
 
-/// Verify a signature of a 32-byte message, returning 1 if valid.
+/// Verify a signature of a `MESSAGE_LEN`-byte message, returning 1 if valid.
 ///
 /// # Safety
 /// `public_key` must hold `PUB_KEY_SIZE` bytes, `message` `MESSAGE_LEN` and `signature` `SIG_SIZE`.
