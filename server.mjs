@@ -14,6 +14,7 @@ import { createServer } from 'node:http';
 import { join } from 'node:path';
 
 import * as baseTx from './lib/base-tx.mjs';
+import * as delegationFw from './lib/delegation.mjs';
 import { decodeFrameTx, fromHex, hex, MODE_PROOF, MODES, reencode, sigHash, txHash, witnessHash } from './lib/frame-tx.mjs';
 import * as monadTx from './lib/monad-tx.mjs';
 import * as rlp from './lib/rlp.mjs';
@@ -36,6 +37,10 @@ const PQ_ACCOUNT_INIT_TEMPLATE =
 const FLAG_REVOKE_DEFAULT_EOA = 0x01;
 const FLAG_LOCKED = 0x02;
 const DELEGATION_MANAGER = '0x78e141fd52ed37ebb239a3f75d1c3b14b05d2724';
+// Known DelegationManagers: the local devnet's, hegota-devnet-0's and the canonical deployment. Others are recognised
+// by a successful getDomainHash() call.
+const HEGOTA_DELEGATION_MANAGER = '0xad32d91b455c9a81ee0a21b443076d440ad20e5e';
+const CANONICAL_DELEGATION_MANAGER = '0xdb9b1e94b5b69df7e401ddbede43491141047db3';
 const EXPIRY_VERIFIER = '0x81413f0cf12e9b6a49b1d0439e081c577d57ffff';
 // Keystore authenticator sentinel of secp256k1 (ECDSA) actors.
 const K1_AUTHENTICATOR = '0x0000000000000000000000000000000000000001';
@@ -147,6 +152,7 @@ const FUNCTIONS = Object.fromEntries(
     'registerAndDisableECDSA(bytes)',
     'validateFrame()',
     'isECDSADisabled()',
+    'redeemDelegations(bytes[],bytes32[],bytes[])',
   ].map((sig) => [selector(sig), sig]),
 );
 const EVENTS = Object.fromEntries(
@@ -154,6 +160,7 @@ const EVENTS = Object.fromEntries(
     'ActorAuthorized(address,bytes32,bytes)',
     'ActorRevoked(address,bytes32)',
     'ECDSADisabled()',
+    'RedeemedDelegation(address,address,(address,address,bytes32,(address,bytes,bytes)[],uint256,bytes))',
     'Transfer(address,address,uint256)',
   ].map((sig) => [topic(sig), sig]),
 );
@@ -179,6 +186,10 @@ const KNOWN = {
   [PQ_FRAME_VALIDATOR]: 'PQ Frame Validator',
   [PQ_SET_SELF_DELEGATE]: 'PQ SetSelfDelegate',
   [DELEGATION_MANAGER]: 'DelegationManager',
+  [HEGOTA_DELEGATION_MANAGER]: 'DelegationManager',
+  [CANONICAL_DELEGATION_MANAGER]: 'DelegationManager',
+  '0x0000000000000000000000000000000000000a11': 'ANY_DELEGATE',
+  ...delegationFw.ENFORCERS,
   [PQ_DELEGATOR]: 'PQ EIP-7702 DeleGator',
   '0xe5391806c1aba7ae89bec48116fe6b310c9616ed': 'ML-DSA-65 Authenticator (Base)',
   '0xb764b7d8a0d59d1532d0b95752e92da1d4a462d3': 'leanSPHINCS Authenticator (Base)',
@@ -706,6 +717,8 @@ function decodeInput(data) {
       const keystoreChanges = inner.slice(0, 10).toLowerCase() === APPLY_CHANGES_SELECTOR ? decodeAccountChanges(inner) : null;
       return { args: keystoreChanges ? [] : [`keystoreCalldata ${(inner.length - 2) / 2} bytes`], disablesECDSA: sig.startsWith('registerAndDisableECDSA('), keystoreChanges, signature: sig };
     }
+    // Decoded in full by analyzeRedemptions; its args are not shown as words.
+    if (sig.startsWith('redeemDelegations(')) return { args: [], signature: sig };
     if (sig === 'validateFrame()' && data.length > 10) {
       const v = parseVerifyData(data);
       if (v) return { args: [`authenticator ${v.authenticator}${KNOWN[v.authenticator] ? ` (${KNOWN[v.authenticator]})` : ''}`, `claim key ${v.claimKey}`], signature: sig };
@@ -716,6 +729,15 @@ function decodeInput(data) {
   const args = [];
   for (let i = 10; i + 64 <= data.length; i += 64) args.push(`0x${data.slice(i, i + 64)}`);
   return { args, signature: sig };
+}
+
+// Deterministic deployer call (salt ‖ init code) deploying a known caveat enforcer, named by its CREATE2 address.
+function decodeEnforcerDeploy(to, data) {
+  const d = (data ?? '').toLowerCase();
+  if (to !== DETERMINISTIC_DEPLOYER || d.length <= 2 + 64) return null;
+  const address = create2Address(DETERMINISTIC_DEPLOYER, `0x${d.slice(2, 66)}`, `0x${d.slice(66)}`);
+  const name = delegationFw.ENFORCERS[address];
+  return name ? { args: [`${name} at ${address}`, `salt 0x${d.slice(2, 66)}`, `init code ${(d.length - 66) / 2} bytes`], signature: `deploy ${name}(salt, initCode)` } : null;
 }
 
 // DeleGator VERIFY frame data: validateFrame() selector ‖ authenticator (20 B) ‖ claim key (32 B).
@@ -804,10 +826,11 @@ async function getTransaction(hash) {
       keystoreChanges: summarizeKeystoreLogs(allLogs),
       gasLimit: BigInt(node.gas),
       input: node.input,
-      inputDecoded: decodeInput(node.input),
+      inputDecoded: decodeInput(node.input) ?? decodeEnforcerDeploy(node.to?.toLowerCase(), node.input),
       logs,
       maxFeePerGas: node.maxFeePerGas ? BigInt(node.maxFeePerGas) : null,
       maxPriorityFeePerGas: node.maxPriorityFeePerGas ? BigInt(node.maxPriorityFeePerGas) : null,
+      redeem: await analyzeRedemptions(node.to?.toLowerCase(), node.input, from),
     };
   }
   const frameTx = await analyzeFrameTx(raw, node, receipt);
@@ -839,6 +862,12 @@ async function analyzeFrameTx(raw, node, receipt) {
   const deployAccount = deployFrame ? decodeDeployFrame(deployFrame.data) : null;
 
   const proofs = await Promise.all(tx.frames.filter((f) => f.mode === MODE_PROOF).map((f) => analyzeProof(f, sender, signedHash)));
+  // SENDER frames calling redeemDelegations: the sender is msg.sender at the DelegationManager, i.e. the redeemer.
+  const redemptions = new Map();
+  for (const f of tx.frames.filter((x) => x.mode === 2)) {
+    const r = await analyzeRedemptions(f.target ?? sender, f.data, sender, proofs, f.index);
+    if (r) redemptions.set(f.index, r);
+  }
   const verifications = await Promise.all(
     tx.frames
       .filter((f) => f.mode === 1 && parseVerifyData(f.data))
@@ -848,20 +877,23 @@ async function analyzeFrameTx(raw, node, receipt) {
   const frames = tx.frames.map((f) => {
     const r = frameReceipts[f.index];
     const target = f.target ?? sender;
+    const redeem = redemptions.get(f.index) ?? null;
+    const proof = proofs.find((p) => p.frameIndex === f.index) ?? null;
+    const proves = proof?.proves?.length ? ` (${proof.proves.map((x) => `${x.label} signature`).join(', ')})` : '';
     return {
       approval: f.mode === 1 ? approvalName(f.flags) : null,
       atomicBatch: Boolean(f.flags & 0x4),
       data: f.data,
       dataSize: (f.data.length - 2) / 2,
-      describe: describeFrame(f, target, sender),
+      describe: redeem ? describeRedemptions(redeem) : `${describeFrame(f, target, sender)}${proves}`,
       executionGas: f.executionGas,
       flags: f.flags,
       index: f.index,
-      dataDecoded: f.mode === MODE_PROOF ? null : f === deployFrame && deployAccount ? { args: [], deployAccount, signature: 'deploy(salt, initCode)' } : decodeInput(f.data),
+      dataDecoded: f.mode === MODE_PROOF ? null : f === deployFrame && deployAccount ? { args: [], deployAccount, signature: 'deploy(salt, initCode)' } : (decodeInput(f.data) ?? decodeEnforcerDeploy(target, f.data)),
       logs: decodeLogs(r?.logs),
       mode: f.mode,
       modeName: MODES[f.mode] ?? `MODE(${f.mode})`,
-      proof: proofs.find((p) => p.frameIndex === f.index) ?? null,
+      proof,
       receipt: r
         ? {
             executionGasUsed: Number(r.executionGasUsed ?? r.gasUsed),
@@ -870,6 +902,7 @@ async function analyzeFrameTx(raw, node, receipt) {
             status: Number(r.status),
           }
         : null,
+      redeem,
       stateGas: f.stateGas,
       target,
       targetIsSender: !f.target,
@@ -1039,6 +1072,138 @@ async function analyzeVerifyFrame(f, sender, signedHash, proofs, { deployAccount
     verifier: auth?.verifier ?? null,
     verifierLabel: auth ? KNOWN[auth.verifier] : null,
   };
+}
+
+// redeemDelegations calldata (Delegation Framework), decoded in full: each delegation chain (leaf → root) with its
+// caveats, its EIP-712 hash recomputed locally and cross-checked with the DelegationManager's getDelegationHash, and its
+// signature: ECDSA recovered over the typed data hash, or a Keystore envelope (sigType 1 ‖ authenticator ‖ claim key)
+// whose envelope digest, Keystore.envelopeDigest(1, delegator, typed hash), must be proven by a PROOF frame of this tx
+// (verifier of the authenticator, key = claim key, msg = digest) for the authenticator's HASCLAIM. Matching PROOF
+// frames get a `proves` link back. Returns null when the data is not redeemDelegations or does not decode.
+async function analyzeRedemptions(target, data, redeemer, proofs = [], frameIndex = null) {
+  if (!target || !(data ?? '').toLowerCase().startsWith(delegationFw.REDEEM_DELEGATIONS_SELECTOR)) return null;
+  let decoded;
+  try {
+    decoded = delegationFw.decodeRedeemDelegations(data);
+  } catch (error) {
+    console.warn(`Could not decode redeemDelegations: ${error?.message ?? error}`);
+    return null;
+  }
+  const delegations = decoded.redemptions.flatMap((r) => r.delegations);
+  const [domainResult, ...hashResults] = await rpcBatch([
+    ['eth_call', [{ data: delegationFw.GET_DOMAIN_HASH_SELECTOR, to: target }, 'latest']],
+    ...delegations.map((d) => ['eth_call', [{ data: delegationFw.getDelegationHashCalldata(d), to: target }, 'latest']]),
+  ]).catch(() => []);
+  const domainHash = /^0x[0-9a-f]{64}$/iu.test(domainResult ?? '') ? domainResult.toLowerCase() : null;
+  const onChainHashes = new Map(delegations.map((d, i) => [d, /^0x[0-9a-f]{64}$/iu.test(hashResults[i] ?? '') ? hashResults[i].toLowerCase() : null]));
+
+  const sigs = new Map(delegations.map((d) => [d, delegationFw.decodeDelegationSignature(d.signature)]));
+  const keystoreSigs = delegations.filter((d) => sigs.get(d).kind === 'keystore' && sigs.get(d).sigType === delegationFw.KEYSTORE_SIG_TYPE);
+  const digestResults = domainHash && keystoreSigs.length
+    ? await rpcBatch(keystoreSigs.map((d) => ['eth_call', [{ data: delegationFw.envelopeDigestCalldata(1, d.delegator, delegationFw.typedDataHash(domainHash, d.hash)), to: KEYSTORE }, 'latest']])).catch(() => [])
+    : [];
+  const digests = new Map(keystoreSigs.map((d, i) => [d, /^0x[0-9a-f]{64}$/iu.test(digestResults[i] ?? '') ? digestResults[i].toLowerCase() : null]));
+
+  const multiple = decoded.redemptions.length > 1;
+  const redemptions = await Promise.all(
+    decoded.redemptions.map(async (r) => {
+      const chain = await Promise.all(
+        r.delegations.map(async (d, i) => {
+          const parent = r.delegations[i + 1] ?? null;
+          const typedHash = domainHash ? delegationFw.typedDataHash(domainHash, d.hash) : null;
+          const label = `delegation #${i}${multiple ? ` of redemption ${r.index}` : ''}`;
+          const signature = await analyzeDelegationSignature(sigs.get(d), d, typedHash, digests.get(d) ?? null, proofs);
+          for (const p of signature.proofs ?? []) {
+            p.proves = [...(p.proves ?? []), { delegationIndex: i, delegator: d.delegator, delegatorLabel: KNOWN[d.delegator] ?? null, frameIndex, label, redemptionIndex: r.index }];
+          }
+          return {
+            ...d,
+            authorityMatchesParent: parent ? d.authority === parent.hash : null,
+            caveats: d.caveats.map((c) => ({ ...c, enforcerLabel: c.enforcerName ?? KNOWN[c.enforcer] ?? null })),
+            delegateAllowed: i === 0 ? d.delegate === redeemer || d.delegate === delegationFw.ANY_DELEGATE : d.delegate === r.delegations[i - 1].delegator || d.delegate === delegationFw.ANY_DELEGATE,
+            delegateIsAny: d.delegate === delegationFw.ANY_DELEGATE,
+            delegateLabel: d.delegate === redeemer ? 'redeemer' : (KNOWN[d.delegate] ?? null),
+            delegatorLabel: KNOWN[d.delegator] ?? null,
+            encoded: undefined,
+            hashOnChain: onChainHashes.get(d) ?? null,
+            index: i,
+            isRoot: d.authority === delegationFw.ROOT_AUTHORITY,
+            label,
+            position: r.delegations.length === 1 ? 'leaf · root' : i === 0 ? 'leaf' : parent ? 'intermediate' : 'root',
+            rootIsLast: parent ? d.authority !== delegationFw.ROOT_AUTHORITY : d.authority === delegationFw.ROOT_AUTHORITY,
+            signature: { ...signature, proofs: undefined, raw: d.signature },
+            typedHash,
+          };
+        }),
+      );
+      // The DelegationManager has the root delegator (or, with no delegations, the redeemer) execute the calls.
+      const executor = chain.length ? chain[chain.length - 1].delegator : redeemer;
+      return {
+        delegations: chain,
+        executions: r.executions.map((e) => ({ ...e, targetLabel: KNOWN[e.target] ?? null })),
+        executor,
+        executorLabel: KNOWN[executor] ?? null,
+        index: r.index,
+        mode: r.mode,
+      };
+    }),
+  );
+  return {
+    domainHash,
+    isDelegationManager: Boolean(domainHash) || [DELEGATION_MANAGER, HEGOTA_DELEGATION_MANAGER, CANONICAL_DELEGATION_MANAGER].includes(target),
+    redeemer,
+    redeemerLabel: KNOWN[redeemer] ?? null,
+    redemptions,
+    target,
+    targetLabel: KNOWN[target] ?? (domainHash ? 'DelegationManager' : null),
+  };
+}
+
+// A delegation signature: an ECDSA signer recovered over the typed data hash, or a Keystore envelope linked to the
+// PROOF frames proving its claim (and its inline proof, if any, verified locally over the envelope digest). The
+// delegator's actor for the claim key is read from its own storage (current state).
+async function analyzeDelegationSignature(sig, d, typedHash, envelopeDigest, proofs) {
+  if (sig.kind === 'ecdsa') {
+    const v = sig.v >= 27 ? sig.v - 27 : sig.v;
+    const recovered = typedHash && v <= 1 ? recoverAddress(fromHex(typedHash), BigInt(sig.r), BigInt(sig.s), v) : { address: null, error: typedHash ? `bad v ${sig.v}` : 'no domain hash' };
+    return { ...sig, algorithm: 'secp256k1 (ECDSA)', lowS: BigInt(sig.s) <= SECP256K1_HALF_N, recovered: recovered.address, recoveryError: recovered.error, signerMatchesDelegator: recovered.address === d.delegator };
+  }
+  if (sig.kind !== 'keystore') return sig;
+  const auth = AUTHENTICATORS[sig.authenticator];
+  const verifier = auth?.verifier ?? null;
+  const matching = envelopeDigest ? proofs.filter((p) => p.resolvedMsg === envelopeDigest && p.key === sig.claimKey && (!verifier || p.verifier === verifier)) : [];
+  const actorId = auth ? auth.actorId(sig.claimKey) : null;
+  const state = actorId ? await readAccountState(d.delegator) : null;
+  const actor = actorId ? describeActor(d.delegator, actorId, await readActorConfig(d.delegator, actorId, state)) : null;
+  let inline = null;
+  if (sig.inlineProof && verifier && envelopeDigest && VERIFIERS[verifier]?.verify) {
+    try {
+      inline = { localVerifier: VERIFIERS[verifier].verifier, verificationError: null, verifies: Boolean(VERIFIERS[verifier].verify(fromHex(sig.claimKey), fromHex(envelopeDigest), fromHex(sig.inlineProof))) };
+    } catch (error) {
+      inline = { localVerifier: VERIFIERS[verifier].verifier, verificationError: String(error?.message ?? error), verifies: false };
+    }
+  }
+  return {
+    ...sig,
+    actor,
+    actorAuthenticatorMatches: Boolean(actor?.live && actor.authenticator === sig.authenticator),
+    actorId,
+    algorithm: verifier ? VERIFIERS[verifier].name : null,
+    authenticatorLabel: KNOWN[sig.authenticator] ?? null,
+    envelopeDigest,
+    inlineProofVerification: inline,
+    proofFrames: matching.map((p) => ({ frameIndex: p.frameIndex, verifies: p.verifies })),
+    proofs: matching,
+    verifier,
+    verifierLabel: verifier ? KNOWN[verifier] : null,
+  };
+}
+
+function describeRedemptions(r) {
+  const n = r.redemptions.reduce((sum, x) => sum + x.delegations.length, 0);
+  const execs = r.redemptions.flatMap((x) => x.executions);
+  const what = execs.length === 1 ? (execs[0].callData === '0x' ? `send ${formatEth(execs[0].value) || '0'} ETH` : execs[0].describe) : `${execs.length} executions`;
+  return `Redeem ${n} delegation${n === 1 ? '' : 's'} → ${r.targetLabel ?? 'DelegationManager'}: ${what}`;
 }
 
 // Base transaction (EIP-8130, type 0x79). The node authenticates sender_auth = authenticator ‖ data with a capped

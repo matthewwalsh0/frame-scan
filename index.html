@@ -357,14 +357,18 @@ const verifyPill = (p) => p.verifies === null
 const algoPill = (p) => p.algorithm ? `<span class="pill ok">${esc(p.algorithm)}</span>${p.poc ? ' <span class="pill skip" title="PoC protocol verifier, not part of EIP-8141">PoC</span>' : ''}` : '<span class="pill bad">unknown verifier</span>';
 const LAYOUT_COLORS = ['var(--accent)', 'var(--accent2)', 'var(--warn)', 'var(--ok)'];
 
+// Delegations whose Keystore envelope digest a PROOF frame proves.
+const provesHtml = (p) => (p.proves ?? []).map((x) => `<div class="chg add" style="margin-bottom:10px"><span class="sign">🔗</span><div><div class="line"><b>Proves ${esc(x.label)} signature of ${addr(x.delegator, x.delegatorLabel)}</b>${x.frameIndex != null ? ` <span class="muted">redeemed in frame ${x.frameIndex}</span>` : ''}</div><div class="meta"><span>msg is that delegation’s Keystore envelope digest and key its claim key, so the authenticator’s HASCLAIM accepts the delegation signature</span></div></div></div>`).join('');
+
 // PROOF frame: the claim (verifier, key, msg) and its proof.
 function proofCard(p, t) {
   return `<div class="card">
     <div class="frame-head"><span class="idx">FRAME ${p.frameIndex} · PROOF</span>${algoPill(p)}${verifyPill(p)}<span class="muted">${num(p.proofSize)} B proof · verifier ${addr(p.verifier, p.verifierLabel)}</span></div>
+    ${provesHtml(p)}
     <div class="sigmap"><div style="flex:${Math.max(64, p.proofSize / 20)};background:var(--proof)">key · 32 B</div><div style="flex:${Math.max(64, p.proofSize / 20)};background:var(--sender)">msg · 32 B</div>${p.layout.map((l, i) => `<div style="flex:${Math.max(l.size, p.proofSize / 10)};background:${LAYOUT_COLORS[i % LAYOUT_COLORS.length]}">${esc(l.name)} · ${num(l.size)} B</div>`).join('')}</div>
     <div class="kv">
       <div class="k">Claim key</div><div class="v mono">${p.key} ${p.keyText ? `<span class="muted">${esc(p.keyText)}</span>` : ''}</div>
-      <div class="k">Message</div><div class="v mono">${p.msgIsSigHash ? `${t.sigHash} <span class="muted">(msg is zero → the canonical sig hash)</span>` : `${p.msg} ${p.resolvedMsg === t.sigHash ? '<span class="pill ok">= sig hash</span>' : '<span class="muted">explicit msg</span>'}`}</div>
+      <div class="k">Message</div><div class="v mono">${p.msgIsSigHash ? `${t.sigHash} <span class="muted">(msg is zero → the canonical sig hash)</span>` : `${p.msg} ${p.resolvedMsg === t.sigHash ? '<span class="pill ok">= sig hash</span>' : p.proves?.length ? `<span class="pill ok">= envelope digest of ${esc(p.proves.map((x) => x.label).join(', '))}</span>` : '<span class="muted">explicit msg</span>'}`}</div>
       <div class="k">Verifier gas</div><div class="v mono">${p.verifierGas != null ? `${num(p.verifierGas)} <span class="muted">frame limit ${num(p.executionGas)} (≥ ${num(p.verifierGas + 100)} required)</span>` : '<span class="muted">not a protocol verifier</span>'}</div>
       <div class="k">Local verification</div><div class="v">${verifyPill(p)} <span class="muted">${p.localVerifier ? `${esc(p.localVerifier)} over the message we recompute from raw bytes` : 'no local verifier for this algorithm; inclusion proves the node accepted the claim (a failing claim invalidates the tx)'}</span></div>
       ${p.verifies !== null ? `<div class="k">Negative control</div><div class="v">${p.tamperedVerifies === false ? '<span class="pill ok">✓ rejects tampered msg</span>' : '<span class="pill bad">✕ accepts tampered msg</span>'} <span class="muted">1 bit of the message flipped</span></div>` : ''}
@@ -429,6 +433,102 @@ function authorizationCard(a, i, t) {
   </div>`;
 }
 
+// Delegation Framework redeemDelegations: delegation chains (leaf → root) with caveats, signatures and hashes, then
+// each redemption's mode and executions.
+const dlgPill = '<span class="pill t6">🔗 Delegation</span>';
+const termValue = (x) => {
+  if (x.type === 'address') return addr(x.value);
+  if (x.type === 'addresses') return x.value.map((a) => addr(a)).join(', ');
+  if (x.type === 'selectors') return `<span class="mono">${x.value.map(esc).join(', ')}</span>`;
+  if (x.type === 'wei') return `<span class="mono">${eth(x.value)} ETH</span> <span class="muted">${num(x.value)} wei</span>`;
+  if (x.type === 'time') return x.value === '0' ? '<span class="muted">unbounded (0)</span>' : `${new Date(Number(x.value) * 1000).toLocaleString()} <span class="muted mono">${x.value}</span>`;
+  if (x.type === 'hex') return `<span class="mono" title="${esc(x.value)}">${x.value.length > 90 ? `${esc(x.value.slice(0, 90))}… <span class="muted">(${num((x.value.length - 2) / 2)} B)</span>` : esc(x.value) || '0x'}</span>`;
+  return `<span class="mono">${esc(x.value)}</span>`;
+};
+function caveatRow(c, i) {
+  const terms = c.termsDecoded
+    ? c.termsDecoded.map((x) => `<span>${esc(x.name)} <b>${termValue(x)}</b></span>`).join('')
+    : `<span>terms <b class="mono">${c.terms === '0x' ? '<span class="muted">empty</span>' : esc(short(c.terms, 16))}</b></span>`;
+  return `<div class="chg neutral"><span class="sign">${i}</span><div><div class="line">${c.enforcerLabel ? `<span class="pill ok">${esc(c.enforcerLabel)}</span>` : '<span class="pill skip">unknown enforcer</span>'} ${addr(c.enforcer)}</div><div class="meta">${terms}<span>args <b class="mono">${c.args === '0x' ? '<span class="muted">empty</span>' : esc(short(c.args, 16))}</b></span></div></div></div>`;
+}
+function delegationSigRows(s, d) {
+  const sigmap = s.layout.length ? `<div class="sigmap">${s.layout.map((l, i) => `<div style="flex:${Math.max(l.size, s.size / 6)};background:${LAYOUT_COLORS[i % LAYOUT_COLORS.length]}">${esc(l.name)} · ${num(l.size)} B</div>`).join('')}</div>` : '';
+  if (s.kind === 'ecdsa') {
+    return { sigmap, rows: `
+      <div class="k">Signature</div><div class="v"><span class="pill ok">secp256k1 (ECDSA)</span> <span class="muted">65 B · r ‖ s ‖ v, over the typed data hash</span></div>
+      <div class="k">Recovered signer</div><div class="v">${s.recovered ? addr(s.recovered) : `<span class="pill bad">recovery failed</span> <span class="muted">${esc(s.recoveryError)}</span>`} ${s.signerMatchesDelegator ? '<span class="pill ok">= delegator</span>' : '<span class="pill bad">≠ delegator</span>'} ${s.lowS ? '' : '<span class="pill bad">high-s</span>'}</div>` };
+  }
+  if (s.kind === 'keystore') {
+    const a = s.actor;
+    const proven = s.proofFrames.length
+      ? s.proofFrames.map((p) => `<span class="pill ${p.verifies === false ? 'bad' : 'ok'}">🔗 frame ${p.frameIndex}${p.verifies ? ' · ✓ valid' : p.verifies === false ? ' · ✕ invalid' : ''}</span>`).join(' ') + ` <span class="muted">PROOF (${esc(s.verifierLabel ?? 'verifier')}, claim key, envelope digest)</span>`
+      : s.inlineProof ? '<span class="muted">no PROOF frame; see the inline proof</span>' : `<span class="pill bad">no PROOF frame proves (${esc(s.verifierLabel ?? 'verifier')}, claim key, envelope digest)</span>`;
+    return { sigmap, rows: `
+      <div class="k">Signature</div><div class="v">${keyPill} <span class="pill tx">sigType ${s.sigType}</span> ${s.algorithm ? `<span class="pill ok">${esc(s.algorithm)}</span>` : '<span class="pill bad">unknown authenticator</span>'} <span class="muted">EIP-8130 Keystore actor envelope, ${num(s.size)} B</span></div>
+      <div class="k">Authenticator</div><div class="v">${addr(s.authenticator, s.authenticatorLabel)} <span class="muted">HASCLAIM(${esc(s.verifierLabel ?? 'verifier')}, claim key, envelope digest)</span></div>
+      <div class="k">Claim key</div><div class="v mono">${s.claimKey}</div>
+      <div class="k">Envelope digest</div><div class="v mono">${s.envelopeDigest ?? '<span class="muted">unavailable (Keystore envelopeDigest call failed)</span>'} <span class="muted">Keystore.envelopeDigest(1, delegator, typed hash), what the PQ key signs</span></div>
+      <div class="k">Proven by</div><div class="v">${proven}</div>
+      ${s.inlineProof ? `<div class="k">Inline proof</div><div class="v">${num(s.inlineProofSize)} B <span class="muted">after the envelope</span> ${s.inlineProofVerification ? verifyPill(s.inlineProofVerification) + ` <span class="muted">${esc(s.inlineProofVerification.localVerifier)} over the envelope digest</span>` : '<span class="pill skip">not verified locally</span>'}</div>` : ''}
+      <div class="k">Delegator’s actor</div><div class="v">${a ? `${a.live ? `<span class="pill ok">live</span> ${esc(a.scopeName ?? '')}` : '<span class="pill bad">not an actor</span>'} ${s.actorAuthenticatorMatches ? '<span class="pill ok">authenticator matches</span>' : ''} <span class="muted">actor ${short(s.actorId, 4)} in the delegator’s storage, current state</span>` : '<span class="muted">—</span>'}</div>` };
+  }
+  return { sigmap, rows: `<div class="k">Signature</div><div class="v">${s.size ? `<span class="pill skip">unrecognised format</span> <span class="muted">${num(s.size)} B, shown raw</span>` : '<span class="muted">empty</span>'}</div>` };
+}
+function delegationCard(d, r) {
+  const s = d.signature;
+  const { sigmap, rows } = delegationSigRows(s, d);
+  const sigOk = s.kind === 'ecdsa' ? s.signerMatchesDelegator : s.kind === 'keystore' ? s.proofFrames.some((p) => p.verifies !== false) || s.inlineProofVerification?.verifies : null;
+  return `<div class="card frame" style="--c:var(--accent)">
+    <div class="frame-head"><span class="idx">${esc(d.label.toUpperCase())} · ${esc(d.position.toUpperCase())}</span>${d.isRoot ? '<span class="pill tx">root authority</span>' : ''}${sigOk === null ? '<span class="pill skip">signature not checked</span>' : sigOk ? '<span class="pill ok">✓ signature</span>' : '<span class="pill bad">✕ signature</span>'}${s.kind === 'keystore' && s.proofFrames.length ? `<span class="pill ok">🔗 proven by frame ${s.proofFrames.map((p) => p.frameIndex).join(', ')}</span>` : ''}<span class="muted">${d.caveats.length} caveat${d.caveats.length === 1 ? '' : 's'}</span></div>
+    ${sigmap}
+    <div class="kv">
+      <div class="k">Delegator</div><div class="v">${addr(d.delegator, d.delegatorLabel)}${d.index === r.delegations.length - 1 ? ' <span class="muted">root: executes the calls</span>' : ''}</div>
+      <div class="k">Delegate</div><div class="v">${d.delegateIsAny ? '<span class="pill skip">ANY_DELEGATE</span> ' : ''}${addr(d.delegate, d.delegateLabel)} ${d.delegateAllowed ? `<span class="pill ok">${d.index === 0 ? 'redeemer allowed' : 'chains to the previous delegator'}</span>` : `<span class="pill bad">${d.index === 0 ? '≠ redeemer' : '≠ previous delegator'}</span>`}</div>
+      <div class="k">Authority</div><div class="v mono">${d.isRoot ? `<span class="pill tx">ROOT_AUTHORITY</span> <span class="muted">0xff…ff</span>` : `${d.authority} <span class="muted">parent delegation hash</span>`} ${d.rootIsLast ? '' : '<span class="pill bad">chain broken</span>'}${d.authorityMatchesParent ? ' <span class="pill ok">= next delegation’s hash</span>' : ''}</div>
+      <div class="k">Salt</div><div class="v mono">${esc(d.salt)}</div>
+      <div class="k">Delegation hash</div><div class="v mono">${d.hash} ${d.hashOnChain ? (d.hashOnChain === d.hash ? '<span class="pill ok">= getDelegationHash</span>' : `<span class="pill bad">≠ getDelegationHash ${short(d.hashOnChain, 4)}</span>`) : '<span class="muted">EIP-712 struct hash, recomputed locally</span>'}</div>
+      <div class="k">Typed data hash</div><div class="v mono">${d.typedHash ?? '<span class="muted">unavailable (no domain hash)</span>'} <span class="muted">keccak256(0x1901 ‖ domain hash ‖ delegation hash)</span></div>
+      ${rows}
+    </div>
+    ${d.caveats.length ? `<div class="muted" style="margin:12px 0 6px;font-size:12px;text-transform:uppercase;letter-spacing:.05em">Caveats (${d.caveats.length})</div>${d.caveats.map(caveatRow).join('')}` : ''}
+    ${s.inlineProof ? `<details><summary>Inline proof (${num(s.inlineProofSize)} bytes)</summary><div class="bytes sig">${s.inlineProof}</div></details>` : ''}
+    <details><summary>Raw signature · ${num(s.size)} bytes</summary><div class="bytes">${s.raw}</div></details>
+  </div>`;
+}
+const executionCall = (e) => e.decoded ? `<span class="pill tx">${esc(e.decoded.name)}</span><div class="mono muted" style="margin:4px 0 0 12px">${e.decoded.args.map((a) => `${esc(a.name)} ${a.type === 'address' ? addr(a.value) : num(a.value)}`).join('<br/>')}</div>` : e.callDataSize ? `<span class="mono muted" title="${esc(e.callData)}">${esc(short(e.callData, 12))} (${num(e.callDataSize)} B)</span>` : '<span class="muted">empty</span>';
+function redeemCard(rd) {
+  return `<div class="card" style="margin-top:6px">
+    <div class="ks-head">${dlgPill}<span class="title">redeemDelegations</span><span class="pill tx">${rd.redemptions.length} redemption${rd.redemptions.length === 1 ? '' : 's'}</span>${rd.isDelegationManager ? '<span class="pill ok">DelegationManager</span>' : '<span class="pill skip">target not confirmed as a DelegationManager</span>'}</div>
+    <div class="ks-meta">
+      <div><div class="k">DelegationManager</div>${addr(rd.target, rd.targetLabel)}</div>
+      <div><div class="k">Redeemer (msg.sender)</div>${addr(rd.redeemer, rd.redeemerLabel)}</div>
+      <div><div class="k">Domain hash</div>${rd.domainHash ? `<span class="mono" title="${rd.domainHash}">${short(rd.domainHash, 8)}</span> <span class="muted">getDomainHash()</span>` : '<span class="muted">unavailable</span>'}</div>
+    </div>
+    ${rd.redemptions.map((r) => `
+      <div class="muted" style="margin:14px 0 8px;font-size:12px;text-transform:uppercase;letter-spacing:.05em">Redemption ${r.index} · delegation chain (leaf → root)</div>
+      ${r.delegations.length ? `<div class="frames">${r.delegations.map((d) => delegationCard(d, r)).join('')}</div>` : '<div class="empty">No delegations: the redeemer executes on itself</div>'}
+      <div class="muted" style="margin:14px 0 8px;font-size:12px;text-transform:uppercase;letter-spacing:.05em">Redemption ${r.index} · executions</div>
+      <div class="ks-meta">
+        <div><div class="k">Mode</div><span class="pill tx">${esc(r.mode.callTypeName)}</span> <span class="pill tx">${esc(r.mode.execTypeName)}</span></div>
+        <div><div class="k">Executed as</div>${addr(r.executor, r.executorLabel)} <span class="muted">executeFromExecutor</span></div>
+        <div><div class="k">Mode code</div><span class="mono" title="${r.mode.raw}">${short(r.mode.raw, 6)}</span></div>
+      </div>
+      <table><thead><tr><th>#</th><th>Target</th><th style="text-align:right">Value</th><th>Call</th></tr></thead><tbody>
+        ${r.executions.map((e, i) => `<tr><td class="mono">${i}<div class="muted" style="font-family:inherit">${esc(e.describe)}</div></td><td>${addr(e.target, e.targetLabel)}</td><td class="mono" style="text-align:right">${eth(e.value)} ETH</td><td>${executionCall(e)}</td></tr>`).join('')}
+      </tbody></table>`).join('')}
+  </div>`;
+}
+// One check per delegation signature of the redemptions.
+const redeemChecks = (rd) => rd ? rd.redemptions.flatMap((r) => r.delegations).map((d) => {
+  const s = d.signature;
+  if (s.kind === 'ecdsa') return check(s.signerMatchesDelegator, `${esc(d.label)} signature (ECDSA)`, `recovered ${short(s.recovered ?? '', 4)} over the EIP-712 typed data hash ${s.signerMatchesDelegator ? '= delegator' : '≠ delegator'}`);
+  if (s.kind === 'keystore') {
+    const proven = s.proofFrames.filter((p) => p.verifies !== false);
+    return check(proven.length || s.inlineProofVerification?.verifies ? Boolean(s.actorAuthenticatorMatches) : false, `${esc(d.label)} signature (${esc(algoShort(s.algorithm) || 'Keystore')})`, proven.length ? `Keystore envelope digest proven by PROOF frame ${proven.map((p) => p.frameIndex).join(', ')}; ${s.actorAuthenticatorMatches ? 'the claim key is a live actor of the delegator (current state)' : 'the claim key is NOT a live actor of the delegator (current state)'}` : s.inlineProofVerification ? `inline proof ${s.inlineProofVerification.verifies ? 'verifies' : 'does NOT verify'} over the envelope digest` : 'no PROOF frame proves the envelope digest');
+  }
+  return check(null, `${esc(d.label)} signature`, 'unrecognised signature format, not checked');
+}).join('') : '';
+
 async function tx(hash) {
   const t = await api(`tx/${hash}`);
   const head = `<h1>Transaction ${typePill(t.type)} ${statusPill(t.receiptStatus)}</h1><div class="sub">${t.hash}${copy(t.hash)}</div>`;
@@ -452,10 +552,11 @@ async function tx(hash) {
     const logs = t.logs.length ? `<h2>Events (${t.logs.length})</h2>${logsHtml(t.logs)}` : '';
     const d = t.inputDecoded;
     const batch = d?.keystoreChanges ? `<h2>${d.signature.startsWith('applySignedAccountChanges(') ? '' : `${esc(d.signature.replace(/\(.+\)$/, ''))} · `}Keystore change batch</h2>${batchCard(d.keystoreChanges)}` : '';
-    const input = d?.keystoreChanges
+    const redeem = t.redeem ? `<h2>Delegation redemption</h2>${redeemCard(t.redeem)}` : '';
+    const input = d?.keystoreChanges || t.redeem
       ? `<h2>Input</h2><details><summary>Raw calldata · ${num((t.input.length - 2) / 2)} bytes</summary><div class="bytes">${t.input}</div></details>`
       : `<h2>Input</h2>${d ? `<div style="margin-bottom:8px">${callText(d)}</div>` : ''}<div class="bytes">${t.input}</div>`;
-    return `${head}${banner}${batch}${overview}${sig}${auths}${logs}${input}<h2>Raw</h2><details><summary>${num(t.rawSize)} bytes</summary><div class="bytes">${t.raw}</div></details>`;
+    return `${head}${banner}${batch}${overview}${redeem}${sig}${auths}${logs}${input}<h2>Raw</h2><details><summary>${num(t.rawSize)} bytes</summary><div class="bytes">${t.raw}</div></details>`;
   }
 
   const flow = `<div class="flow">${t.frames.map((f) => `<div class="step" style="--c:${MODE_COLORS[f.modeName]}"><b>${f.index} · ${f.modeName}</b>${esc(f.describe)}<br/>${statusPill(f.receipt?.status)} <small>${f.receipt ? `${num(f.receipt.gasUsed)} gas` : ''}</small></div>`).join('')}</div>`;
@@ -466,6 +567,7 @@ async function tx(hash) {
       ? check(null, `${esc(p.algorithm ?? 'Unknown')} claim (frame ${p.frameIndex})`, p.protocolVerifier ? 'not verified locally (no local verifier); the node accepted it, as a failing claim invalidates the tx' : 'the target is not a known protocol verifier')
       : check(p.verifies && p.tamperedVerifies === false, `${esc(p.algorithm)} claim valid (frame ${p.frameIndex})`, `verified independently with ${esc(p.localVerifier)} over the ${p.msgIsSigHash ? 'sig hash we recompute from raw bytes' : 'explicit msg'}; a 1-bit tampered msg ${p.tamperedVerifies === false ? 'is rejected' : 'is NOT rejected'}`)).join('')}
     ${t.verifications.map(verificationChecks).join('')}
+    ${t.frames.map((f) => redeemChecks(f.redeem)).join('')}
     ${check(t.checks.reencodeMatchesRaw, 'Decoding is lossless', 'independent RLP decoder: re-encoding equals the raw bytes from the node')}
     ${check(t.checks.hashMatches, 'Tx hash recomputed', 'keccak256(0x06 ‖ rlp([sig hash, witness hash])) equals the node’s tx hash')}
     ${check(t.checks.nodeAgrees, 'Node agrees', 'our decoding of the raw bytes matches the node’s JSON fields')}
@@ -476,7 +578,7 @@ async function tx(hash) {
     const used = f.receipt ? f.receipt.executionGasUsed : 0;
     const data = f.proof
       ? `<div class="k">Data</div><div class="v mono">key ‖ msg ‖ proof <span class="muted">(${num(f.dataSize)} B, see the proof below)</span></div>`
-      : f.dataDecoded?.deployAccount || f.dataDecoded?.keystoreChanges ? '' : `<div class="k">Data</div><div class="v mono">${f.dataDecoded ? `${callText(f.dataDecoded)}<br/>` : ''}${f.dataSize ? `${esc(f.data)} <span class="muted">(${f.dataSize} B)</span>` : '<span class="muted">empty</span>'}</div>`;
+      : f.dataDecoded?.deployAccount || f.dataDecoded?.keystoreChanges || f.redeem ? '' : `<div class="k">Data</div><div class="v mono">${f.dataDecoded ? `${callText(f.dataDecoded)}<br/>` : ''}${f.dataSize ? `${esc(f.data)} <span class="muted">(${f.dataSize} B)</span>` : '<span class="muted">empty</span>'}</div>`;
     return `<div class="card frame" style="--c:${c}">
       <div class="frame-head"><span class="idx">FRAME ${f.index}</span><span class="pill m-${f.modeName}">${f.modeName}</span>${statusPill(f.receipt?.status)}<span class="desc">${esc(f.describe)}</span></div>
       <div class="kv">
@@ -489,8 +591,8 @@ async function tx(hash) {
       </div>
       ${f.proof ? proofCard(f.proof, t) : ''}
       ${f.verification ? verificationCard(f.verification) : ''}
-      ${f.dataDecoded?.deployAccount ? deployCard(f.dataDecoded.deployAccount) : f.dataDecoded?.keystoreChanges ? batchCard(f.dataDecoded.keystoreChanges) : ''}
-      ${f.proof || f.dataDecoded?.deployAccount || f.dataDecoded?.keystoreChanges ? `<details><summary>Raw frame data · ${num(f.dataSize)} bytes</summary><div class="bytes">${esc(f.data)}</div></details>` : ''}
+      ${f.dataDecoded?.deployAccount ? deployCard(f.dataDecoded.deployAccount) : f.dataDecoded?.keystoreChanges ? batchCard(f.dataDecoded.keystoreChanges) : f.redeem ? redeemCard(f.redeem) : ''}
+      ${f.proof || f.dataDecoded?.deployAccount || f.dataDecoded?.keystoreChanges || f.redeem ? `<details><summary>Raw frame data · ${num(f.dataSize)} bytes</summary><div class="bytes">${esc(f.data)}</div></details>` : ''}
       ${f.logs.length ? `<div class="muted" style="margin:12px 0 6px;font-size:12px;text-transform:uppercase;letter-spacing:.05em">Events (${f.logs.length})</div>${logsHtml(f.logs)}` : ''}
       </div>`;
   }).join('')}</div>`;
