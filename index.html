@@ -60,11 +60,13 @@
   .frame-head .desc { font-weight: 600; }
   .gasbar { height: 6px; border-radius: 4px; background: var(--line); overflow: hidden; margin-top: 4px; width: 220px; }
   .gasbar span { display: block; height: 100%; background: var(--c); }
-  .flow { display: flex; align-items: stretch; gap: 0; margin: 6px 0 4px; overflow-x: auto; }
-  .flow .step { flex: 1; min-width: 160px; padding: 12px 14px; border: 1px solid var(--line); background: var(--panel); position: relative; }
+  .flow { display: flex; align-items: stretch; gap: 0; margin: 8px 0 6px; overflow-x: auto; }
+  .flow .step { flex: 1; min-width: 180px; padding: 16px 18px; border: 1px solid var(--line); background: var(--panel); position: relative; display: flex; flex-direction: column; gap: 8px; line-height: 1.4; }
   .flow .step:first-child { border-radius: 12px 0 0 12px; } .flow .step:last-child { border-radius: 0 12px 12px 0; }
   .flow .step + .step { border-left: 0; }
   .flow .step b { display: block; color: var(--c); font-size: 12px; letter-spacing: .05em; }
+  .flow .step .desc { flex: 1; }
+  .flow .step .st { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .flow .step small { color: var(--muted); }
   .checks { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 10px; }
   .check { display: flex; gap: 10px; align-items: flex-start; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel); }
@@ -209,7 +211,7 @@ function ecdsaBanner(e, from, t) {
       ? 'The sender’s code became the EIP-7851 <span class="mono">0xef0101</span> delegation indicator in this transaction.'
       : t?.pqMode === 'base' || t?.pqMode === 'monad'
       ? 'The account’s PQ Lean DeleGator set its ECDSA-disabled storage flag (no EIP-7851 on this chain): the account refuses ECDSA signatures and the node rejects its ECDSA-signed transactions.'
-      : 'The account called its PQ Lean DeleGator (<span class="mono">initializeAndDisableECDSA</span> / <span class="mono">setSigners4337AndDisableECDSA</span> / <span class="mono">disableECDSA</span>), which ran EIP-7851 <span class="mono">SETSELFDELEGATE</span>, rewriting its <span class="mono">0xef0100</span> delegation indicator to <span class="mono">0xef0101‖DeleGator</span>.';
+      : 'The account called its PQ Lean DeleGator (<span class="mono">migrate</span> to the DeleGator itself), which ran EIP-7851 <span class="mono">SETSELFDELEGATE</span>, rewriting its <span class="mono">0xef0100</span> delegation indicator to <span class="mono">0xef0101‖DeleGator</span>.';
     return `<div class="card" style="margin-top:14px;border-color:#7f1d1d">${ecdsaPill} <b>This transaction permanently disabled the ECDSA key of ${addr(from)}</b><div class="muted" style="margin-top:6px">${how} ${e.disabledVia ? 'The signal is the sender’s code before and after this block.' : 'The signal is the DeleGator’s <span class="mono">ECDSADisabled()</span> event.'} From now on ECDSA-signed transactions from this account never reach a block and its 7702 authorizations are skipped.</div></div>`;
   }
   if (e.senderNow?.ecdsaDisabled) return `<div class="card" style="margin-top:14px">${ecdsaPill} <span class="muted">The sender has since disabled its ECDSA key (current state): ${disableText(e.senderNow)}.</span></div>`;
@@ -461,9 +463,9 @@ function delegationSigRows(s, d) {
   }
   if (s.kind === 'frameClaim') {
     return { sigmap, rows: `
-      <div class="k">Signature</div><div class="v">${keyPill} <span class="pill tx">frame claim 0x0${s.sigType}</span> ${s.algorithm ? `<span class="pill ok">${esc(s.algorithm)}</span>` : ''} <span class="muted">${num(s.size)} B · type ‖ verifier ‖ frame key; the proofs are PROOF frames over the typed hash</span></div>
-      <div class="k">Selected signer</div><div class="v">${addr(s.verifier, s.verifierLabel)} ${keyText(s.frameKey)} ${s.selectedIsSigner ? '<span class="pill ok">is a signer</span>' : '<span class="pill bad">not a signer of the delegator</span>'}</div>
-      <div class="k">Claims</div><div class="v">${s.claims.length ? s.claims.map((c) => `<div>${keyChip(c)} ${addr(c.frameVerifier, c.frameVerifierLabel)} ${c.proofFrame !== null ? `<span class="pill ${c.proofVerifies === false ? 'bad' : 'ok'}">🔗 frame ${c.proofFrame}${c.proofVerifies ? ' · ✓ valid' : c.proofVerifies === false ? ' · ✕ invalid' : ''}</span>` : '<span class="pill bad">no PROOF frame</span>'}${c.selected ? ' <span class="pill tx">selected</span>' : ''}</div>`).join('') : '<span class="pill bad">the delegator has no signers</span>'} <span class="muted">validateFrameClaims: every signer’s claim must be proven (current state)</span></div>` };
+      <div class="k">Signature</div><div class="v">${keyPill} <span class="pill tx">claim signature 0x0${s.sigType}</span> ${s.algorithm ? `<span class="pill ok">${esc(s.algorithm)}</span>` : ''} <span class="muted">${num(s.size)} B · lean-account ERC-1271; the proofs are PROOF frames over the delegator’s message hash</span></div>
+      <div class="k">Message hash</div><div class="v">${s.messageHash ? keyText(s.messageHash) : '<span class="pill bad">no domain hash</span>'} <span class="muted">EIP-712 AccountMessage(typed hash) at the delegator</span></div>
+      <div class="k">Claims</div><div class="v">${s.claims.length ? s.claims.map((c) => `<div>${keyChip(c)} ${addr(c.frameVerifier, c.frameVerifierLabel)} ${c.proofFrame !== null ? `<span class="pill ${c.proofVerifies === false ? 'bad' : 'ok'}">🔗 frame ${c.proofFrame}${c.proofVerifies ? ' · ✓ valid' : c.proofVerifies === false ? ' · ✕ invalid' : ''}</span>` : '<span class="pill bad">no PROOF frame</span>'}</div>`).join('') : '<span class="pill bad">the delegator has no signers</span>'} <span class="muted">validateMessageClaims: every signer’s claim must be proven (current state)</span></div>` };
   }
   if (s.kind === 'signers') {
     return { sigmap, rows: `
@@ -475,7 +477,7 @@ function delegationSigRows(s, d) {
 function delegationCard(d, r) {
   const s = d.signature;
   const { sigmap, rows } = delegationSigRows(s, d);
-  const sigOk = s.kind === 'ecdsa' ? s.signerMatchesDelegator && s.ecdsaDisabled !== true : s.kind === 'frameClaim' ? s.selectedIsSigner && s.allClaimsProven : s.kind === 'signers' ? s.verifies : null;
+  const sigOk = s.kind === 'ecdsa' ? s.signerMatchesDelegator && s.ecdsaDisabled !== true : s.kind === 'frameClaim' ? s.allClaimsProven : s.kind === 'signers' ? s.verifies : null;
   return `<div class="card frame" style="--c:var(--accent)">
     <div class="frame-head"><span class="idx">${esc(d.label.toUpperCase())} · ${esc(d.position.toUpperCase())}</span>${d.isRoot ? '<span class="pill tx">root authority</span>' : ''}${sigOk === null ? '<span class="pill skip">signature not checked</span>' : sigOk ? '<span class="pill ok">✓ signature</span>' : '<span class="pill bad">✕ signature</span>'}${s.kind === 'frameClaim' && s.proofFrames.length ? `<span class="pill ok">🔗 proven by frame ${s.proofFrames.map((p) => p.frameIndex).join(', ')}</span>` : ''}<span class="muted">${d.caveats.length} caveat${d.caveats.length === 1 ? '' : 's'}</span></div>
     ${sigmap}
@@ -519,7 +521,7 @@ function redeemCard(rd) {
 const redeemChecks = (rd) => rd ? rd.redemptions.flatMap((r) => r.delegations).map((d) => {
   const s = d.signature;
   if (s.kind === 'ecdsa') return check(s.signerMatchesDelegator && s.ecdsaDisabled !== true, `${esc(d.label)} signature (ECDSA)`, `recovered ${short(s.recovered ?? '', 4)} over the EIP-712 typed data hash ${s.signerMatchesDelegator ? '= delegator' : '≠ delegator'}${s.ecdsaDisabled ? '; the delegator has disabled ECDSA (current state)' : ''}`);
-  if (s.kind === 'frameClaim') return check(s.selectedIsSigner && s.allClaimsProven, `${esc(d.label)} signature (${esc(algoShort(s.algorithm) || 'frame claim')})`, s.claims.length ? `${s.claims.filter((c) => c.proofFrame !== null).length}/${s.claims.length} delegator signer claims proven over the typed hash by PROOF frame ${s.proofFrames.map((p) => p.frameIndex).join(', ') || '—'}; selected signer ${s.selectedIsSigner ? 'is' : 'is NOT'} a signer (current state)` : 'the delegator has no signers (current state)');
+  if (s.kind === 'frameClaim') return check(s.allClaimsProven, `${esc(d.label)} signature (${esc(algoShort(s.algorithm) || 'frame claim')})`, s.claims.length ? `${s.claims.filter((c) => c.proofFrame !== null).length}/${s.claims.length} delegator signer claims proven over the typed hash by PROOF frame ${s.proofFrames.map((p) => p.frameIndex).join(', ') || '—'}; selected signer ${s.selectedIsSigner ? 'is' : 'is NOT'} a signer (current state)` : 'the delegator has no signers (current state)');
   if (s.kind === 'signers') return check(s.verifies, `${esc(d.label)} signature (${esc(s.algorithm ?? 'signers')})`, `${s.checks.filter((c) => c.verifies).length}/${s.checks.length} signer signatures verify locally over the typed hash`);
   return check(null, `${esc(d.label)} signature`, 'unrecognised signature format, not checked');
 }).join('') : '';
@@ -555,7 +557,7 @@ async function tx(hash) {
     return `${head}${banner}${batch}${overview}${redeem}${sig}${auths}${logs}${input}<h2>Raw</h2><details><summary>${num(t.rawSize)} bytes</summary><div class="bytes">${t.raw}</div></details>`;
   }
 
-  const flow = `<div class="flow">${t.frames.map((f) => `<div class="step" style="--c:${MODE_COLORS[f.modeName]}"><b>${f.index} · ${f.modeName}</b>${esc(f.describe)}<br/>${statusPill(f.receipt?.status)} <small>${f.receipt ? `${num(f.receipt.gasUsed)} gas` : ''}</small></div>`).join('')}</div>`;
+  const flow = `<div class="flow">${t.frames.map((f) => `<div class="step" style="--c:${MODE_COLORS[f.modeName]}"><b>${f.index} · ${f.modeName}</b><div class="desc">${esc(f.describe)}</div><div class="st">${statusPill(f.receipt?.status)} <small>${f.receipt ? `${num(f.receipt.gasUsed)} gas` : ''}</small></div></div>`).join('')}</div>`;
 
   const checks = `<div class="checks">
     ${check(t.receiptStatus === 1, 'Included & succeeded', `block #${t.blockNumber}, ${t.frames.filter((f) => f.receipt?.status === 1).length}/${t.frames.length} frames succeeded`)}

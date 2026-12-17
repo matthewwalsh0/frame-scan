@@ -23,17 +23,19 @@ const HOST = process.env.HOST ?? '127.0.0.1';
 const PORT = Number(process.env.PORT ?? 8780);
 // PQ Lean DeleGator (PQLeanDeleGator.sol): EIP-7702 delegations and deployed PQ accounts run it, with their lean-account
 // signers (verifier, key) in their own storage.
-const PQ_DELEGATOR = (process.env.PQ_DELEGATOR ?? '0x9f271556924e3d95cAabff1f9c75a81d711BE566').toLowerCase();
+const PQ_DELEGATOR = (process.env.PQ_DELEGATOR ?? '0xF6f5efD8D5926f82E3fB06bC51fdAF621B4A8746').toLowerCase();
 // New PQ accounts are deployed by the deterministic CREATE2 deployer with salt 0 and init code
-// PQ_ACCOUNT_INIT_TEMPLATE ‖ abi.encode(delegator, verifier, bytes32 key) (PQLeanAccountInitCode.sol), which writes the
+// PQ_ACCOUNT_INIT_TEMPLATE ‖ abi.encode(delegator, verifier, key length) ‖ key (PQLeanAccountInitCode.sol), which writes the
 // signer into the account's own storage, emits SignerAdded from it, and returns an ERC-1167 proxy to the delegator.
 const DETERMINISTIC_DEPLOYER = '0x4e59b44847b379578588920ca78fbf26c0b4956c';
 const PQ_ACCOUNT_INIT_TEMPLATE =
-  '0x606038605f19015f395f5160018060a01b036020511660405160017f5c08e982f7811d8b28e0836222868ad6f68ac86c2eb628c4952fc30085a29b0055817f9f52c2353adb3437ca290773d52fb58f00869183c634f2e509f98adc3dc9db205560415f5160206100f75f395f51905f52555f5160206100f75f395f51905f525f528060205f205560205f52602080526040527fd18aba3fddeecdc42561f261442590a5d090a047ee658eefe7ad6f52094db3c160605fa269363d3d373d3d3d363d7360b01b5f90815260609190911b6001600160601b031916600a526e5af43d82803e903d91602b57fd5bf360881b601e52602d90f3fe9f52c2353adb3437ca290773d52fb58f00869183c634f2e509f98adc3dc9db21';
+  '0x6101716060815f395f519060018060a01b03602051169060405190606082820101381415602083101761014c5760017f5c08e982f7811d8b28e0836222868ad6f68ac86c2eb628c4952fc30085a29b0055827f9f52c2353adb3437ca290773d52fb58f00869183c634f2e509f98adc3dc9db2055600182811b015f5160206101515f395f51905f52555f5160206101515f395f51905f525f5260205f2060205f5282602052601f83019260608460051c935f8019860160051b60400152016040395f5b828110610137575050507fd18aba3fddeecdc42561f261442590a5d090a047ee658eefe7ad6f52094db3c190601f19166040015fa269363d3d373d3d3d363d7360b01b5f90815260609190911b6001600160601b031916600a526e5af43d82803e903d91602b57fd5bf360881b601e52602d90f35b8060019160051b6040015181840155016100c2565b5f80fdfe9f52c2353adb3437ca290773d52fb58f00869183c634f2e509f98adc3dc9db21';
 const DELEGATION_MANAGER = '0x78e141fd52ed37ebb239a3f75d1c3b14b05d2724';
-// Known DelegationManagers: the local devnet's, hegota-devnet-0's and the canonical deployment. Others are recognised
-// by a successful getDomainHash() call.
+// Known DelegationManagers: the PoC's (the same on every devnet and hegota-devnet-0), hegota-devnet-0's earlier one and
+// the canonical deployment. Others are recognised by a successful getDomainHash() call.
 const HEGOTA_DELEGATION_MANAGER = '0xad32d91b455c9a81ee0a21b443076d440ad20e5e';
+// The EVM leanSPHINCS verifier, behind lean-account's LeanSphincsVerifier.
+const LEAN_SPHINCS = '0x7d958f195d9198f6c7baed30e4b440afa33ac80e';
 const CANONICAL_DELEGATION_MANAGER = '0xdb9b1e94b5b69df7e401ddbede43491141047db3';
 const EXPIRY_VERIFIER = '0x81413f0cf12e9b6a49b1d0439e081c577d57ffff';
 // The Base devnet's native secp256k1 sender_auth authenticator.
@@ -123,12 +125,14 @@ export const VERIFIERS = {
   },
 };
 
-// ERC-7913 verifiers of lean-account signers (PQPrecompileVerifier, the same address on every chain): a signer's key is
-// the 32-byte claim key of the matching EIP-8141 protocol verifier (keccak256(pk) for ML-DSA-65 and leanSPHINCS, the
-// public key for SLH-DSA), its signature that verifier's proof, and frameClaim(key) = (protocol verifier, key).
+// ERC-7913 verifiers of lean-account signers, the same address on every chain. lean-account's LeanSphincsVerifier
+// verifies leanSPHINCS in EVM code: its key is the 36-byte public key, its signature the raw signature, and
+// frameClaim(key) = (0x81a3, keccak256(pk)). The PQPrecompileVerifiers of the devnets' callable precompiles take the
+// 32-byte claim key of the matching EIP-8141 protocol verifier (keccak256(pk) for ML-DSA-65, the public key for
+// SLH-DSA), that verifier's proof as signature, and frameClaim(key) = (protocol verifier, key).
 const SIGNER_VERIFIERS = {
   '0x215876d757cfe1f6415564728ee64716ff1ac223': { frameVerifier: '0x00000000000000000000000000000000000081a4', name: 'ML-DSA-65 Verifier' },
-  '0x0050dbbb3e5d6289ecdbeb6f4dfd93baca8b5cce': { frameVerifier: '0x00000000000000000000000000000000000081a3', name: 'leanSPHINCS Verifier' },
+  '0x67c3c9cd3bcebe23660b1cff2899e2b4557b6d87': { frameVerifier: '0x00000000000000000000000000000000000081a3', name: 'LeanSphincsVerifier', publicKeyLength: 36 },
   '0xfeefc0f0a11430372ad745f4c86c6fef97b98c08': { frameVerifier: '0x00000000000000000000000000000000000081a5', name: 'SLH-DSA-SHA2-128s Verifier' },
 };
 // Monad FLEX_AUTH schemes, verified with the claim verification of the matching protocol verifier.
@@ -140,21 +144,21 @@ const MONAD_SCHEME_VERIFIERS = {
 // Known contract ABI fragments, matched by selector / topic computed locally.
 const SIGNER_LIST_FUNCTIONS = [
   'initialize((address,bytes)[])',
-  'initializeAndDisableECDSA((address,bytes)[])',
-  'initializeWithECDSA((address,bytes)[])',
   'setSigners((address,bytes)[])',
   'setSigners4337((address,bytes)[],bytes[])',
-  'setSigners4337AndDisableECDSA((address,bytes)[],bytes[])',
+  'setSignersAndMigrate((address,bytes)[],address,bytes)',
 ];
+// ERC-7579 batch mode of the DeleGator's execute(bytes32,bytes).
+const BATCH_MODE = `0x01${'00'.repeat(31)}`;
 const FUNCTIONS = Object.fromEntries(
   [
     ...SIGNER_LIST_FUNCTIONS,
     'disableECDSA()',
+    'execute(bytes32,bytes)',
     'frameClaim(bytes)',
     'isECDSADisabled()',
     'migrate(address,bytes)',
     'redeemDelegations(bytes[],bytes32[],bytes[])',
-    'setSignersAndMigrate((address,bytes)[],address,bytes)',
     'signers()',
     'verifyFrame()',
   ].map((sig) => [selector(sig), sig]),
@@ -188,6 +192,7 @@ const KNOWN = {
   [DETERMINISTIC_DEPLOYER]: 'Deterministic deployer',
   [DELEGATION_MANAGER]: 'DelegationManager',
   [HEGOTA_DELEGATION_MANAGER]: 'DelegationManager',
+  [LEAN_SPHINCS]: 'LeanSphincs (EVM verifier)',
   [CANONICAL_DELEGATION_MANAGER]: 'DelegationManager',
   '0x0000000000000000000000000000000000000a11': 'ANY_DELEGATE',
   ...delegationFw.ENFORCERS,
@@ -373,7 +378,7 @@ function signerInfo(verifier, key) {
   const k = key.toLowerCase();
   return {
     algorithm: known ? VERIFIERS[known.frameVerifier].name : null,
-    frameKey: known && k.length === 66 ? k : null,
+    frameKey: !known ? null : known.publicKeyLength ? (k.length === 2 + known.publicKeyLength * 2 ? hex(keccak_256(fromHex(k))) : null) : k.length === 66 ? k : null,
     frameVerifier: known?.frameVerifier ?? null,
     frameVerifierLabel: known ? KNOWN[known.frameVerifier] : null,
     key: k,
@@ -454,20 +459,26 @@ function create2Address(deployer, salt, initCode) {
 }
 
 // Address of the PQ account of a signer: CREATE2 by the deterministic deployer, salt 0, init code
-// PQ_ACCOUNT_INIT_TEMPLATE ‖ abi.encode(delegator, verifier, key).
+// PQ_ACCOUNT_INIT_TEMPLATE ‖ abi.encode(delegator, verifier, key length) ‖ key.
 function pqAccountAddress(delegator, verifier, key) {
-  const initCode = `${PQ_ACCOUNT_INIT_TEMPLATE}${delegator.slice(2).padStart(64, '0')}${verifier.slice(2).padStart(64, '0')}${key.slice(2)}`;
+  const length = ((key.length - 2) / 2).toString(16);
+  const initCode = `${PQ_ACCOUNT_INIT_TEMPLATE}${delegator.slice(2).padStart(64, '0')}${verifier.slice(2).padStart(64, '0')}${length.padStart(64, '0')}${key.slice(2)}`;
   return create2Address(DETERMINISTIC_DEPLOYER, `0x${'00'.repeat(32)}`, initCode);
 }
 
 // Deploy frame of a new PQ account (target the deterministic deployer): data = salt (32) ‖ init code, the init code
-// ending in abi.encode(delegator, verifier, key). The account is the CREATE2 address of the init code.
+// PQ_ACCOUNT_INIT_TEMPLATE ‖ abi.encode(delegator, verifier, key length) ‖ key. The account is the CREATE2 address of
+// the init code.
 function decodeDeployFrame(data) {
   const d = (data ?? '').toLowerCase();
-  if (d.length < 2 + 64 + 192) return null;
+  const template = PQ_ACCOUNT_INIT_TEMPLATE.slice(2);
   const salt = `0x${d.slice(2, 66)}`;
   const initCode = `0x${d.slice(66)}`;
-  const args = abiReader(d.slice(-192));
+  const tail = d.slice(66 + template.length);
+  if (!d.slice(66).startsWith(template) || tail.length < 192) return null;
+  const args = abiReader(tail.slice(0, 192));
+  const keyLength = Number(BigInt(args.word(64)));
+  if (tail.length !== 192 + keyLength * 2) return null;
   const delegator = args.address(0);
   return {
     account: create2Address(DETERMINISTIC_DEPLOYER, salt, initCode),
@@ -475,13 +486,13 @@ function decodeDeployFrame(data) {
     delegatorLabel: KNOWN[delegator] ?? null,
     initCodeSize: (initCode.length - 2) / 2,
     salt,
-    signer: signerInfo(args.address(32), args.word(64)),
-    templateMatches: initCode.slice(0, -192) === PQ_ACCOUNT_INIT_TEMPLATE,
+    signer: signerInfo(args.address(32), `0x${tail.slice(192)}`),
+    templateMatches: true,
   };
 }
 
 // Post-quantum authority of an EOA: an EIP-7702 delegation, or its EIP-7851 0xef0101 variant once ECDSA is disabled
-// on a frame chain (initializeAndDisableECDSA / setSigners4337AndDisableECDSA → SETSELFDELEGATE). Chains without frames
+// on a frame chain (migrate to the DeleGator itself → SETSELFDELEGATE). Chains without frames
 // keep 0xef0100 and disable ECDSA with a storage flag instead, read through isECDSADisabled(). When it happened comes
 // from the DeleGator's ECDSADisabled() event.
 async function getDelegation(address, code) {
@@ -667,8 +678,8 @@ function abiReader(body) {
 
 // A lean-account signer update called by the account on itself (a SENDER frame or an ECDSA self-call): the new signer
 // list, the proofs of setSigners4337 (each key's signature over setSignersHash, checked with its verifier), and whether
-// it disables ECDSA (initializeAndDisableECDSA SETSELFDELEGATEs to 0xef0101 on frame chains; the 4337 variant sets the
-// storage flag elsewhere).
+// it disables ECDSA (setSignersAndMigrate to the DeleGator SETSELFDELEGATEs to 0xef0101 on frame chains; disableECDSA
+// sets the storage flag elsewhere, batched after setSigners4337 by execute).
 function decodeSignerUpdate(sig, data) {
   const body = data.slice(10);
   const r = abiReader(body);
@@ -676,10 +687,10 @@ function decodeSignerUpdate(sig, data) {
   const signers = sig.startsWith('disableECDSA') ? null : decodeSignerArray(body, r.uint(0)).map((x) => signerInfo(x.verifier, x.key));
   const proofs = sig.includes('bytes[]') ? decodeBytesArray(body, r.uint(32)).map((p, i) => ({ index: i, size: (p.length - 2) / 2 })) : null;
   return {
-    disablesECDSA: /DisableECDSA|^disableECDSA/u.test(name),
-    // initializeAndDisableECDSA proves each key in a PROOF frame over the sig hash (HASCLAIM); the 4337 variants carry
-    // an ERC-7913 signature of setSignersHash per key; the others are authorised by the caller alone.
-    keyProof: name === 'initializeAndDisableECDSA' ? 'PROOF frames (HASCLAIM over the sig hash)' : proofs ? 'ERC-7913 signatures of setSignersHash' : null,
+    disablesECDSA: name === 'disableECDSA' || name === 'setSignersAndMigrate',
+    // setSigners4337 carries an ERC-7913 signature of setSignersHash per key; the others are authorised by the caller
+    // alone.
+    keyProof: proofs ? 'ERC-7913 signatures of setSignersHash' : null,
     name,
     proofs,
     replaces: name.startsWith('setSigners'),
@@ -692,6 +703,7 @@ function decodeInput(data) {
   if (!sig) return null;
   try {
     if (SIGNER_LIST_FUNCTIONS.includes(sig) || sig === 'disableECDSA()') return { args: [], signature: sig, signerUpdate: decodeSignerUpdate(sig, data) };
+    if (sig === 'execute(bytes32,bytes)') return decodeBatch(data) ?? { args: ['(not a batch)'], signature: sig };
     // Decoded in full by analyzeRedemptions; its args are not shown as words.
     if (sig.startsWith('redeemDelegations(')) return { args: [], signature: sig };
   } catch {
@@ -700,6 +712,38 @@ function decodeInput(data) {
   const args = [];
   for (let i = 10; i + 64 <= data.length; i += 64) args.push(`0x${data.slice(i, i + 64)}`);
   return { args, signature: sig };
+}
+
+// The DeleGator's execute(bytes32,bytes) with a batch of calls, as Base chains disable ECDSA: setSigners4337 then
+// disableECDSA, shown as one signer update.
+function decodeBatch(data) {
+  const body = data.slice(10);
+  const r = abiReader(body);
+  if (r.word(0).toLowerCase() !== BATCH_MODE) return null;
+  const inner = r.bytes(r.uint(32)).slice(2);
+  const ir = abiReader(inner);
+  const base = ir.uint(0);
+  const count = ir.uint(base);
+  const calls = [];
+  for (let i = 0; i < count; i++) {
+    const off = base + 32 + ir.uint(base + 32 + i * 32);
+    const callOff = off + ir.uint(off + 64);
+    calls.push({ data: `0x${inner.slice((callOff + 32) * 2, (callOff + 32 + ir.uint(callOff)) * 2)}`, target: ir.address(off) });
+  }
+  const names = calls.map((c) => FUNCTIONS[c.data.slice(0, 10)] ?? c.data.slice(0, 10));
+  const updates = calls.map((c, i) => (SIGNER_LIST_FUNCTIONS.includes(names[i]) || names[i] === 'disableECDSA()' ? decodeSignerUpdate(names[i], c.data) : null)).filter(Boolean);
+  const signature = `execute(batch: ${names.map((n) => n.replace(/\(.*$/u, '')).join(', ')})`;
+  if (!updates.length) return { args: calls.map((c, i) => `${names[i]} → ${c.target}`), signature };
+  const list = updates.find((u) => u.signers);
+  return {
+    args: [],
+    signature,
+    signerUpdate: {
+      ...(list ?? updates[0]),
+      disablesECDSA: updates.some((u) => u.disablesECDSA),
+      name: names.map((n) => n.replace(/\(.*$/u, '')).join(' + '),
+    },
+  };
 }
 
 // Deterministic deployer call (salt ‖ init code) deploying a known caveat enforcer, named by its CREATE2 address.
@@ -1003,6 +1047,18 @@ function verifyLeanSphincsClaim(key, msg, proof) {
   }
 }
 
+// The protocol verifier proof of a signer's ERC-7913 signature: the public key followed by the signature for a
+// public-key signer (LeanSphincsVerifier), else the signature itself.
+function signerProof(signer, signature) {
+  return SIGNER_VERIFIERS[signer.verifier]?.publicKeyLength ? new Uint8Array([...fromHex(signer.key), ...signature]) : signature;
+}
+
+let chainIdPromise = null;
+function getChainId() {
+  chainIdPromise ??= rpc('eth_chainId', []).then(Number);
+  return chainIdPromise;
+}
+
 let leanSphincs = null;
 function getLeanSphincs() {
   leanSphincs ??= new WebAssembly.Instance(
@@ -1120,8 +1176,8 @@ function analyzeValidationPrefix(frames, sender, chainId, frameReceipts) {
 
 // redeemDelegations calldata (Delegation Framework), decoded in full: each delegation chain (leaf → root) with its
 // caveats, its EIP-712 hash recomputed locally and cross-checked with the DelegationManager's getDelegationHash, and its
-// signature: ECDSA recovered over the typed data hash, a frame claim signature (0x01 ‖ verifier ‖ frame key) whose
-// delegator signers' claims must all be proven over the typed hash by PROOF frames of this tx, or lean-account signer
+// signature: ECDSA recovered over the typed data hash, lean-account's claim signature 0x01 whose delegator signers'
+// claims must all be proven over its message hash of the typed hash by PROOF frames of this tx, or lean-account signer
 // signatures checked locally. Matching PROOF frames get a `proves` link back. Returns null when the data is not redeemDelegations or does not decode.
 async function analyzeRedemptions(target, data, redeemer, proofs = [], frameIndex = null) {
   if (!target || !(data ?? '').toLowerCase().startsWith(delegationFw.REDEEM_DELEGATIONS_SELECTOR)) return null;
@@ -1149,8 +1205,9 @@ async function analyzeRedemptions(target, data, redeemer, proofs = [], frameInde
         r.delegations.map(async (d, i) => {
           const parent = r.delegations[i + 1] ?? null;
           const typedHash = domainHash ? delegationFw.typedDataHash(domainHash, d.hash) : null;
+          const messageHash = typedHash ? delegationFw.messageHash(d.delegator, await getChainId(), typedHash) : null;
           const label = `delegation #${i}${multiple ? ` of redemption ${r.index}` : ''}`;
-          const signature = await analyzeDelegationSignature(sigs.get(d), d, typedHash, proofs);
+          const signature = await analyzeDelegationSignature(sigs.get(d), d, typedHash, messageHash, proofs);
           for (const p of signature.proofs ?? []) {
             p.proves = [...(p.proves ?? []), { delegationIndex: i, delegator: d.delegator, delegatorLabel: KNOWN[d.delegator] ?? null, frameIndex, label, redemptionIndex: r.index }];
           }
@@ -1170,6 +1227,7 @@ async function analyzeRedemptions(target, data, redeemer, proofs = [], frameInde
             position: r.delegations.length === 1 ? 'leaf · root' : i === 0 ? 'leaf' : parent ? 'intermediate' : 'root',
             rootIsLast: parent ? d.authority !== delegationFw.ROOT_AUTHORITY : d.authority === delegationFw.ROOT_AUTHORITY,
             signature: { ...signature, proofs: undefined, raw: d.signature },
+            messageHash,
             typedHash,
           };
         }),
@@ -1198,10 +1256,10 @@ async function analyzeRedemptions(target, data, redeemer, proofs = [], frameInde
 }
 
 // A delegation signature, checked against the delegator's lean signers (current state): an ECDSA signer recovered over
-// the typed data hash; a frame claim signature linked to the PROOF frames proving each signer's claim over the typed
-// hash (the PROOF frame message is the typed hash itself); or per-signer ERC-7913 signatures verified locally with the
-// signer's protocol verifier (key = frame key, signature = proof).
-async function analyzeDelegationSignature(sig, d, typedHash, proofs) {
+// the typed data hash; lean-account's claim signature 0x01 linked to the PROOF frames proving each signer's claim over
+// the delegator's message hash of the typed hash; or per-signer ERC-7913 signatures of the message hash verified
+// locally with the signer's protocol verifier.
+async function analyzeDelegationSignature(sig, d, typedHash, messageHash, proofs) {
   if (sig.kind === 'ecdsa') {
     const v = sig.v >= 27 ? sig.v - 27 : sig.v;
     const recovered = typedHash && v <= 1 ? recoverAddress(fromHex(typedHash), BigInt(sig.r), BigInt(sig.s), v) : { address: null, error: typedHash ? `bad v ${sig.v}` : 'no domain hash' };
@@ -1214,29 +1272,27 @@ async function analyzeDelegationSignature(sig, d, typedHash, proofs) {
   if (sig.kind === 'frameClaim') {
     const matched = [];
     const claims = signers.map((c) => {
-      const proof = typedHash ? proofs.find((p) => p.verifier === c.frameVerifier && p.key === c.frameKey && p.resolvedMsg === typedHash) : null;
+      const proof = messageHash ? proofs.find((p) => p.verifier === c.frameVerifier && p.key === c.frameKey && p.resolvedMsg === messageHash) : null;
       if (proof) matched.push(proof);
-      return { ...c, proofFrame: proof?.frameIndex ?? null, proofVerifies: proof?.verifies ?? null, selected: c.verifier === sig.verifier && c.frameKey === sig.frameKey };
+      return { ...c, proofFrame: proof?.frameIndex ?? null, proofVerifies: proof?.verifies ?? null };
     });
-    const selected = claims.find((c) => c.selected) ?? null;
     return {
       ...sig,
-      algorithm: selected?.algorithm ?? signerInfo(sig.verifier, sig.frameKey).algorithm,
+      algorithm: claims.map((c) => c.algorithm).filter(Boolean).join(' + ') || null,
       allClaimsProven: claims.length > 0 && claims.every((c) => c.proofFrame !== null && c.proofVerifies !== false),
       claims,
       isLeanAccount: Boolean(lean),
       proofFrames: matched.map((p) => ({ frameIndex: p.frameIndex, verifies: p.verifies })),
+      messageHash,
       proofs: matched,
-      selectedIsSigner: Boolean(selected),
-      verifierLabel: KNOWN[sig.verifier] ?? null,
     };
   }
   const checks = signers.map((c, i) => {
-    const proof = sig.proofs[i] ? fromHex(sig.proofs[i]) : null;
+    const proof = sig.proofs[i] ? signerProof(c, fromHex(sig.proofs[i])) : null;
     const v = VERIFIERS[c.frameVerifier];
-    if (!proof || !typedHash || !v?.verify || !c.frameKey) return { ...c, proofSize: proof?.length ?? 0, verificationError: proof ? (typedHash ? 'no local verifier' : 'no domain hash') : 'missing signature', verifies: false };
+    if (!proof || !messageHash || !v?.verify || !c.frameKey) return { ...c, proofSize: proof?.length ?? 0, verificationError: proof ? (messageHash ? 'no local verifier' : 'no domain hash') : 'missing signature', verifies: false };
     try {
-      return { ...c, localVerifier: v.verifier, proofSize: proof.length, verificationError: null, verifies: Boolean(v.verify(fromHex(c.frameKey), fromHex(typedHash), proof)) };
+      return { ...c, localVerifier: v.verifier, proofSize: proof.length, verificationError: null, verifies: Boolean(v.verify(fromHex(c.frameKey), fromHex(messageHash), proof)) };
     } catch (error) {
       return { ...c, localVerifier: v.verifier, proofSize: proof.length, verificationError: String(error?.message ?? error), verifies: false };
     }
@@ -1359,7 +1415,7 @@ async function analyzeBaseAuth(tx, sender, signedHash) {
   const signers = lean?.signers ?? [];
   const chunks = delegationFw.splitSignerSignatures(data) ?? [];
   const checks = signers.map((c, i) => {
-    const proof = chunks[i] ?? null;
+    const proof = chunks[i] ? signerProof(c, chunks[i]) : null;
     const v = VERIFIERS[c.frameVerifier];
     const base = { ...c, proofSize: proof?.length ?? 0, publicKey: proof && c.frameVerifier?.endsWith('81a4') && proof.length > 1952 ? hex(proof.subarray(0, 1952)) : proof && c.frameVerifier?.endsWith('81a3') && proof.length > 36 ? hex(proof.subarray(0, 36)) : null };
     if (!proof || !v?.verify || !c.frameKey) return { ...base, localVerifier: v?.verifier ?? null, tamperedVerifies: null, verificationError: proof ? 'no local verifier' : 'missing signature', verifies: false };
